@@ -11,13 +11,12 @@ uses free-body MuJoCo physics throughout; there is no Physics tab or supported-b
 From the repository root, using your project Python environment:
 
 ```sh
-python -m pip install -r desktop/requirements-simulation.txt
+python -m pip install -r desktop/requirements.txt
 python desktop
 ```
 
-The normal desktop requirements still support the rest of the application without
-MuJoCo. Starting simulation reports missing optional dependencies. Training also
-needs Gymnasium, Stable Baselines3 and PyTorch, installed by the simulation requirements.
+The desktop requirements include MuJoCo, Gymnasium, Stable Baselines3 and PyTorch
+for simulation and walking-policy training.
 
 1. Open **Simulation** and press **Start**, or click any saved animation to start
    automatically. The bundled URDF and offline bounds profile are used with a

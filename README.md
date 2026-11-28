@@ -36,9 +36,9 @@ setup, and the [DYNAMIXEL guide](ros2/saprog_dynamixel/README.md) for servo topi
 commands and configuration.
 
 The **Simulation** tab uses native MuJoCo for fast physics, embedded rendering,
-existing controller animations and PPO walking-policy training. Install
-`desktop/requirements-simulation.txt` for these optional capabilities. Controller
-can explicitly target simulation or the physical robot. See the
+existing controller animations and PPO walking-policy training. These dependencies
+are included in `desktop/requirements.txt`. Controller can explicitly target
+simulation or the physical robot. See the
 [MuJoCo guide](docs/mujoco-simulation.md). The passive
 [Gazebo integration](ros2/saprog_simulation/README.md) remains available.
 

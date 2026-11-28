@@ -47,7 +47,7 @@ def policy_document(sim):
                        for a, b in zip((39, 64, 64), (64, 64, 12))]}
 
 
-@unittest.skipUnless(HAS_MUJOCO, "Install desktop/requirements-simulation.txt")
+@unittest.skipUnless(HAS_MUJOCO, "Install desktop/requirements.txt")
 class PhysicsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -247,7 +247,7 @@ class PhysicsTests(unittest.TestCase):
                         initial_penetration)
 
 
-@unittest.skipUnless(HAS_MUJOCO, "Install desktop/requirements-simulation.txt")
+@unittest.skipUnless(HAS_MUJOCO, "Install desktop/requirements.txt")
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
         self.hardware = RosDataManager()
