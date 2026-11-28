@@ -3,6 +3,10 @@
   "name": "Offline AX-18A baseline",
   "provenance": "Assumed symmetric +/-150 degree simulation stops; not measured EEPROM limits or calibrated mechanical clearances.",
   "units": "radians",
+  "mechanism": {
+    "knee_solref": "0.01 1",
+    "x3_worst_case_factor": 1.5
+  },
   "servo_bounds": {
     "servo_11": [
       -2.6179938779914944,

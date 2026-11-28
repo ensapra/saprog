@@ -206,8 +206,12 @@ joint velocities, previous actions and requested forward/side/yaw velocity. It
 requires no synthetic root velocity or optional IMU input on hardware. Reward
 uses simulator-only body velocity tracking, uprightness, action smoothness and
 motor work; falling ends an episode. Motor strength and floor friction vary
-between episodes. This is a baseline proprioceptive walking task, without terrain,
-latency, sensor-noise, supply, cable or flexible-plastic models.
+between episodes. The reward also discourages action jerk and encourages
+opposite-phase diagonal shoulder motion, corresponding to a trot-like dog gait,
+while penalizing splitting within each diagonal pair. This is a baseline
+proprioceptive walking task, without terrain,
+latency, sensor-noise, supply or cable models. The knee links have configurable
+compliance, as described below.
 
 Each action offsets the nominal pose by at most 0.35 radians. The shared action
 adapter limits target changes to the equivalent of AX speed 150 and clips to the
@@ -299,11 +303,26 @@ in the explicit motor feedback at 2 ms during rest-pose settling.
 
 The importer does not edit the source URDF. It preserves every link parent/child
 relationship, origin, axis, mesh placement, mass, centre of mass, inertia tensor
-and all four mimic multipliers/offsets. MuJoCo equality constraints implement
-the passive knee relationships; only twelve motor joints are actuated. Limits
+and all four mimic multipliers/offsets. The passive knee relationships are
+implemented as soft MuJoCo equality constraints; the multiplier retains the
+mechanical lever ratio while the constraint impedance allows relative knee deflection.
+Only twelve motor joints are actuated. Limits
 come from the selected offline profile and are transformed into the calibrated
 joint coordinates. The default +/-150 degree profile is an assumption, not a
 mechanical-clearance or EEPROM measurement.
+
+The offline profile contains `mechanism.knee_solref`, currently assumed to be
+`0.01 1` seconds/damping ratio. Replace this only with measured PLA/linkage
+deflection data; it is not a measured stiffness. The URDF's `-2.4` or `2.4`
+mimic multiplier is retained, so foot-link loading and the crank/x3 servo share
+the mechanism kinematics and virtual-work lever effect rather than treating x3 as
+an independent 1:1 hinge.
+
+The offline profile also sets `mechanism.x3_worst_case_factor` to `1.5`.
+This preserves the exact 2.4 mechanism and joint motion model while derating only
+the effective x3 torque capacity from 1.8 N m to 1.2 N m. It represents a worst-case
+3.6:1 effective lever/loading scenario. Actual AX-18A stall torque remains 1.8 N m;
+the factor changes the simulated load requirement, not the motor specification.
 
 Visuals use the provided CAD meshes. MuJoCo collides each mesh's convex hull with
 the floor and enables contact between different legs. Contacts within the same
@@ -321,7 +340,8 @@ at 12 V. Torque strength is the AX Torque Limit register (0–1023), not N m:
 and 1023 caps it at 1.8 N m. The approximation intersects this command ceiling
 with the available torque-speed envelope; it does not multiply two reductions.
 Braking retains the selected torque ceiling. Supply loading, temperature,
-compliance settings and servo firmware dynamics are not simulated.
+measured servo firmware dynamics are not simulated. PLA compliance is represented
+by an assumed soft constraint until measured knee deflection data is available.
 The full and single-leg URDFs specify 1.8 N m and 10.1578162466 rad/s for driven
 joints. The four knee mimic joints remain passive and receive no motor effort.
 

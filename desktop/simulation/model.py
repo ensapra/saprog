@@ -37,6 +37,21 @@ def validate_profile(document):
     array = np.asarray([bounds[s] for s in SERVOS], dtype=float)
     if array.shape != (12, 2) or not np.isfinite(array).all() or np.any(array[:, 0] >= array[:, 1]):
         raise ValueError("Bounds must be finite lower/upper pairs")
+    mechanism = document.get("mechanism", {})
+    if not isinstance(mechanism, dict):
+        raise ValueError("Mechanism settings must be a mapping")
+    solref = mechanism.get("knee_solref", "0.01 1")
+    if not isinstance(solref, str):
+        raise ValueError("Knee solref must be a string")
+    parts = solref.split()
+    if len(parts) != 2:
+        raise ValueError("Knee solref must contain time constant and damping ratio")
+    time_constant, damping_ratio = (float(part) for part in parts)
+    if not np.isfinite([time_constant, damping_ratio]).all() or time_constant <= 0 or damping_ratio <= 0:
+        raise ValueError("Knee solref values must be finite and positive")
+    x3_load_factor = float(mechanism.get("x3_worst_case_factor", 1.))
+    if not np.isfinite(x3_load_factor) or x3_load_factor < 1:
+        raise ValueError("x3 worst-case factor must be finite and at least 1")
     return document
 
 
@@ -44,6 +59,7 @@ def configuration_signature(urdf=URDF, config=CONFIG):
     # Changing encoder calibration or geometry invalidates an exported controller.
     calibration = [model_calibration(s) for s in SERVOS]
     return hashlib.sha256(Path(urdf).read_bytes() + Path(config).read_bytes()
+                          + json.dumps(bounds_profile()).encode()
                           + json.dumps(calibration).encode()).hexdigest()
 
 
@@ -89,6 +105,8 @@ def build_model(*, urdf=URDF, profile=None, supported=False, timestep=.001, heig
                   rgba=".18 .22 .25 1", friction="1 .005 .0001", contype="1",
                   conaffinity=str(2 | all_leg_collision_bits))
     equality = ET.SubElement(xml, "equality")
+    mechanism = profile.get("mechanism", {})
+    knee_solref = mechanism.get("knee_solref", "0.01 1")
     actuators = ET.SubElement(xml, "actuator")
     by_parent = {}
     for joint in joints:
@@ -132,7 +150,8 @@ def build_model(*, urdf=URDF, profile=None, supported=False, timestep=.001, heig
                 lo, hi = sorted(multiplier*(gain*v+offset)+intercept
                                 for v in bounds[servo_by_joint[driving]])
                 ET.SubElement(equality, "joint", joint1=joint_name, joint2=driving,
-                              polycoef=f"{intercept} {multiplier} 0 0 0", solref=".004 1")
+                              polycoef=f"{intercept} {multiplier} 0 0 0",
+                              solref=knee_solref)
             axis = joint.find("axis")
             ET.SubElement(body, "joint", name=joint_name, type="hinge",
                           axis=axis.get("xyz") if axis is not None else "1 0 0",
@@ -182,6 +201,6 @@ def build_model(*, urdf=URDF, profile=None, supported=False, timestep=.001, heig
     if visited != links.keys():
         raise ValueError("URDF contains disconnected links")
     model = mujoco.MjModel.from_xml_string(ET.tostring(xml, encoding="unicode"))
-    if model.nu != 12 or model.neq != 4:
-        raise ValueError("Expected twelve motors and four original mimic constraints")
+    if model.nu != 12 or model.neq != 4 or model.ntendon != 0:
+        raise ValueError("Expected twelve motors and four compliant mimic constraints")
     return model

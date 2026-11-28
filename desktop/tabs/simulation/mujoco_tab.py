@@ -306,6 +306,7 @@ class MuJoCoTab(QWidget):
         speed_hint.setWordWrap(True)
         learning_form.addRow(speed_hint)
         self.resume_training = QCheckBox("Continue previous training")
+        self.resume_training.setChecked(True)
         self.resume_training.setToolTip(
             "Use the saved PPO checkpoint beside the policy export, if available. "
             "For older JSON-only policies, start from the actor weights with a fresh optimizer.")

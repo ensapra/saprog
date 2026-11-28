@@ -46,6 +46,7 @@ class WalkingEnv(gym.Env):
         self.fixed_command = "command" in (options or {})
         self.previous_q = self.sim.positions.copy()
         self.previous_action = np.zeros(12)
+        self.previous_previous_action = np.zeros(12)
         self.previous_target = self.sim.initial.copy()
         self.steps = 0
         return observation(self.previous_q, self.previous_q, self.previous_action, self.command), {}
@@ -63,8 +64,19 @@ class WalkingEnv(gym.Env):
                           -(yaw_speed-self.command[2])**2/.25)
         metrics = self.sim.metrics()
         fallen = metrics["height"] < .065 or metrics["tilt"] > .9
+        action_change = np.asarray(action)-self.previous_action
+        action_jerk = action_change-(self.previous_action-self.previous_previous_action)
+        shoulder_velocity = self.sim.velocities[[1, 4, 7, 10]]
+        diagonal_a = float(np.mean(shoulder_velocity[[0, 3]]))
+        diagonal_b = float(np.mean(shoulder_velocity[[1, 2]]))
+        diagonal_phase = abs(diagonal_a-diagonal_b)/(1+abs(diagonal_a)+abs(diagonal_b))
+        diagonal_cohesion = (np.mean((shoulder_velocity[[0, 3]]-diagonal_a)**2)
+                             + np.mean((shoulder_velocity[[1, 2]]-diagonal_b)**2))
         reward = (float(tracking) + .2*rotation[2, 2] - .05*np.mean(np.square(action))
-                  - .1*np.mean(np.square(np.asarray(action)-self.previous_action))
+                  - .18*np.mean(np.square(action_change))
+                  - .12*np.mean(np.square(action_jerk))
+                  + .10*diagonal_phase
+                  - .08*diagonal_cohesion
                   - .001*np.sum(np.abs(self.sim.data.ctrl*self.sim.data.qvel[self.sim.vadr]))
                   - 2*fallen)
         # Teach transitions and neutral commands within an episode as well.
@@ -72,6 +84,7 @@ class WalkingEnv(gym.Env):
             self.command = np.asarray(self.command_sampler.sample(self.np_random))
         obs = observation(self.sim.positions, self.previous_q, action, self.command)
         self.previous_q = self.sim.positions.copy()
+        self.previous_previous_action = self.previous_action.copy()
         self.previous_action = np.clip(action, -1, 1)
         self.previous_target = targets
         self.steps += 1

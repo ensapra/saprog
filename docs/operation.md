@@ -198,7 +198,7 @@ tab initially requests no ROS provider. Defaults
 are a headless server, 0.5× simulation speed and a 4 ms physics step. An optional
 viewer can be opened and closed while physics continues. Pause, Resume, Reset
 and Stop affect only this simulation. Joints move freely under gravity with the
-URDF's native mimic constraints. See the [simulation guide](../ros2/saprog_simulation/README.md)
+URDF's mimic constraints with configurable linkage compliance. See the [simulation guide](../ros2/saprog_simulation/README.md)
 for requirements, timing, physics settings and command isolation.
 
 ## Snapshot format

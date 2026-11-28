@@ -99,12 +99,14 @@ class PhysicsTests(unittest.TestCase):
             parent = sim.model.body(joint.find("parent").get("link"))
             self.assertEqual(child.parentid[0], parent.id)
         self.assertEqual(sim.model.neq, 4)
+        self.assertEqual(sim.model.ntendon, 0)
         self.assertEqual(sim.model.nu, 12)
         self.assertEqual(URDF.read_bytes(), original)
         sim.initial = np.array([0 if s.endswith("1") else .55 for s in SERVOS])
 
     def test_motor_tracking_torque_release_and_coupling_under_load(self):
         sim = self.sim
+        np.testing.assert_allclose(sim.model.eq_solref[:, 0], .01, atol=1e-12)
         sim.command(["servo_11", "servo_13"], [.2, .7], 100, 1023)
         sim.step(round(1/sim.model.opt.timestep))
         self.assertLess(abs(sim.positions[0]-.2), .025)
@@ -138,6 +140,7 @@ class PhysicsTests(unittest.TestCase):
                 sim.reference[:] = sim.targets
                 sim.step()
                 expected = np.full(12, STALL_TORQUE*fraction)
+                expected[sim.x3_indices] /= sim.x3_worst_case_factor
                 np.testing.assert_allclose(abs(sim.data.qfrc_actuator[sim.vadr]), expected, atol=1e-12)
                 self.assertTrue(np.all(abs(sim.data.actuator_force[sim.aids]) <= STALL_TORQUE))
                 self.assertTrue(np.all(sim.speeds <= NO_LOAD_SPEED))

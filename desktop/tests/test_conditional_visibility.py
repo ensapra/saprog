@@ -52,6 +52,7 @@ class MuJoCoVisibilityTests(unittest.TestCase):
 
     def test_training_rows_follow_continuous_mode_and_selected_motion_families(self):
         tab = self.tab
+        self.assertTrue(tab.resume_training.isChecked())
         self.assert_form_row(tab.learning_form, tab.training_steps, False)
         tab.training_steps.setValue(2048)
         tab.continuous_training.setChecked(False)

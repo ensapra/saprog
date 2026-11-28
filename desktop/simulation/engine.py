@@ -35,6 +35,10 @@ class Simulation:
                         float(m.get("offset", "0"))) for j in ET.parse(urdf).getroot().findall("joint")
                        if (m := j.find("mimic")) is not None]
         self.strength = 1.
+        self.x3_worst_case_factor = float(self.profile.get("mechanism", {}).get(
+            "x3_worst_case_factor", 1.))
+        self.x3_indices = np.array([index for index, servo in enumerate(SERVOS)
+                                    if servo.endswith(("13", "23", "33", "43"))])
         self.kp = 12.
         self.kd = .12
         self.reset()
@@ -85,7 +89,9 @@ class Simulation:
             step = self.speeds * self.model.opt.timestep
             self.reference += np.clip(self.targets - self.reference, -step, step)
             requested = self.kp * (self.reference - q) - self.kd * v
-            cap = torque_capacity(requested, v, self.torque, self.strength)
+            strengths = np.full(12, self.strength)
+            strengths[self.x3_indices] /= self.x3_worst_case_factor
+            cap = torque_capacity(requested, v, self.torque, strengths)
             force = np.clip(requested, -cap, cap) * self.enabled
             self.saturation = (abs(requested) > cap) & self.enabled
             self.data.ctrl[self.aids] = force / self.gains
