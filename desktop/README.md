@@ -21,8 +21,8 @@ built and launched from [ros2](../ros2/).
 | Static Animator | Snapshot Creator, saved Keyframes, per-servo movement and Puppet Mode |
 | TimeLine | Local snapshot-reference sequence editing, with waits and transition settings |
 | Motion Recorder | Record a fixed-length loop, then layer other-leg recordings over it |
-| Controller | Native pygame gamepad detection, per-GUID mappings and snapshot/sequence execution |
-| Simulation | On-demand Gazebo URDF import, gravity, pause/reset and optional viewer |
+| Controller | Native pygame gamepad detection, per-GUID action bindings, configurable analog policy translation/turning and snapshot/sequence execution |
+| Simulation | Always-on free-body MuJoCo physics, mouse-controlled preview, torque-free drop/reset, clickable animations and PPO walking policies |
 | Single Leg Test | Single-leg URDF meshes, Cartesian joystick foot control, live servo mapping, recorded sequence previews and knee/foot calibration |
 
 Drag tabs to reorder them. Double-click a tab to detach it; closing the detached
@@ -31,8 +31,9 @@ control behavior, servo-limit refresh, sequence cancellation and file formats.
 See [IMU](../docs/imu.md) and the [servo package](../ros2/saprog_dynamixel/README.md)
 for ROS topics and hardware configuration.
 
-See the [simulation guide](../ros2/saprog_simulation/README.md) for the lightweight
-defaults, Gazebo dependencies and isolated simulation controls.
+See the [MuJoCo simulation guide](../docs/mujoco-simulation.md) for optional
+dependencies, physics controls, controller destinations and walking-policy training.
+The [legacy Gazebo guide](../ros2/saprog_simulation/README.md) describes passive ROS simulation.
 See the [single-leg guide](../docs/single-leg-test.md) for servo/URDF
 calibration, simplified joystick controls and sequence previews.
 

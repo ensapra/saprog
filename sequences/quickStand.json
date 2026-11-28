@@ -1,0 +1,37 @@
+{
+  "kind": "saprog_timeline",
+  "schema_version": 2,
+  "steps": [
+    {
+      "snapshot": "rest.json",
+      "motion": {
+        "speed": 1023,
+        "torque": 1023
+      },
+      "overrides": {}
+    },
+    {
+      "snapshot": "frontJump1.json",
+      "motion": {
+        "speed": 1023,
+        "torque": 1023
+      },
+      "overrides": {},
+      "duration": {
+        "mode": "seconds",
+        "seconds": 0.2
+      }
+    },
+    {
+      "snapshot": "stand.json",
+      "motion": {
+        "speed": 1023,
+        "torque": 1023
+      },
+      "overrides": {}
+    }
+  ],
+  "on_end": "on",
+  "loop": false,
+  "smooth_playback": false
+}

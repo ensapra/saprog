@@ -156,10 +156,72 @@ class TopicTests(unittest.TestCase):
                 received_at_ns=self.node.get_clock().now().nanoseconds,
             )
             with patch.object(subscriptions.time, "monotonic", return_value=103):
-                self.assertEqual(self.topics.topic_status("/temperature", 1), "Stale IMU data")
+                self.assertEqual(self.topics.topic_status("/temperature", 1), "Stale DYNAMIXEL data")
+
+
+    def test_waiting_and_stale_status_identifies_the_device(self):
+        with patch.object(subscriptions.time, "monotonic", return_value=100):
+            for topic, source in (("/saprog/joint_states", "DYNAMIXEL"),
+                                  ("/saprog/imu/data_raw", "IMU"),
+                                  ("/saprog/simulation/status", "simulation")):
+                self.assertEqual(self.topics.topic_status(topic, 1), f"Waiting for {source} data")
+                self.topics.last_message_at[topic] = 97
+                self.assertEqual(self.topics.topic_status(topic, 1), f"Stale {source} data")
 
 
 class NodeProcessesTests(unittest.TestCase):
+    def test_absent_imu_skips_build_and_launch_then_recovers(self):
+        manager = processes.NodeProcesses("/workspace", threading.Event(), Mock())
+        manager.start_time = 0
+        request = {"topic": "/saprog/imu/data_raw", "package": "saprog_imu", "executable": "imu_publisher_node"}
+        key = (request["package"], request["executable"])
+        node = Mock()
+        node.count_publishers.return_value = 0
+        with patch.object(processes, "prepare_imu", side_effect=[processes.ImuNotConnected(), "/dev/ttyACM7"]), patch.object(
+            processes, "ensure_executable",
+        ) as build, patch.object(processes, "launch_node") as launch, patch.object(
+            processes, "emit",
+        ), patch.object(processes.time, "monotonic", return_value=100) as clock:
+            manager._build_and_launch(key, request["topic"], request)
+            manager.collect_results()
+            build.assert_not_called()
+            launch.assert_not_called()
+            self.assertEqual(manager.failures, {})
+            self.assertEqual(manager.set_status.call_args.args[1], "IMU not connected")
+            other_topic = dict(request, topic="/saprog/imu/mag")
+            with patch.object(processes.threading, "Thread") as thread:
+                manager.ensure_provider(other_topic, node, Mock())
+                thread.assert_not_called()
+                self.assertEqual(manager.set_status.call_args.args, (other_topic["topic"], "IMU not connected"))
+                clock.return_value = 105
+                manager.ensure_provider(request, node, Mock())
+                thread.assert_called_once()
+            manager._build_and_launch(key, request["topic"], request)
+            manager.collect_results()
+            build.assert_called_once()
+            launch.assert_called_once_with("/workspace", "saprog_imu", "imu_publisher_node", imu_device="/dev/ttyACM7")
+            self.assertIn(key, manager.processes)
+
+    def test_imu_detection_does_not_hold_up_servo_startup(self):
+        manager = processes.NodeProcesses("/workspace", threading.Event(), Mock())
+        imu_request = {"topic": "/saprog/imu/data_raw", "package": "saprog_imu", "executable": "imu_publisher_node"}
+        servo_request = {"topic": "/joint_states", "package": "saprog_dynamixel", "executable": "servos"}
+
+        def detect(_workspace):
+            self.assertTrue(manager.build_lock.acquire(blocking=False))
+            manager.build_lock.release()
+            manager._build_and_launch(("saprog_dynamixel", "servos"), "/joint_states", servo_request)
+            raise processes.ImuNotConnected()
+
+        with patch.object(processes, "prepare_imu", side_effect=detect), patch.object(
+            processes, "ensure_executable",
+        ) as build, patch.object(processes, "launch_node") as launch, patch.object(processes, "emit"):
+            manager._build_and_launch(("saprog_imu", "imu_publisher_node"), imu_request["topic"], imu_request)
+            manager.collect_results()
+        self.assertEqual(build.call_args.args[1], "saprog_dynamixel")
+        self.assertEqual(launch.call_count, 1)
+        self.assertIn(("saprog_dynamixel", "servos"), manager.processes)
+
     def test_relaunch_reuses_successful_build_and_reports_process_exit(self):
         manager = processes.NodeProcesses("/workspace", threading.Event(), Mock())
         request = {"topic": "/topic", "package": "pkg", "executable": "node"}

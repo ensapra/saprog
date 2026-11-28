@@ -247,4 +247,6 @@ class SimulationTab(QWidget):
 
 
 def create_tab(ros_manager=None):
-    return SimulationTab(ros_manager=ros_manager)
+    from .mujoco_tab import MuJoCoTab
+
+    return MuJoCoTab(ros_manager=ros_manager)

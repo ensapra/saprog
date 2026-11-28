@@ -1,0 +1,308 @@
+"""Resource, recovery and evaluation tests, including real spawn subprocesses."""
+
+import importlib.util
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from simulation.resources import limit_cpu_threads, select_device, worker_count
+from simulation.train import argument_parser
+from simulation.training_runtime import (
+    StopRequest,
+    TrainingSession,
+    atomic_checkpoint,
+    evaluate,
+    train_continuously,
+)
+
+HAS_RL = all(importlib.util.find_spec(name) for name in
+             ("torch", "stable_baselines3", "mujoco"))
+
+
+class ResourceTests(unittest.TestCase):
+    def test_worker_default_reserves_cpu_and_caps_fanout(self):
+        for cpus, expected in ((1, 1), (2, 1), (4, 3), (64, 4)):
+            with self.subTest(cpus=cpus), patch("simulation.resources.available_cpus", return_value=cpus):
+                self.assertEqual(worker_count(), expected)
+                self.assertEqual(worker_count(1), 1)
+                with self.assertRaises(ValueError):
+                    worker_count(cpus+1)
+                with self.assertRaises(ValueError):
+                    worker_count(-1)
+
+    def test_cpu_fallback_and_explicit_cuda_failure(self):
+        torch = Mock()
+        torch.cuda.is_available.return_value = False
+        self.assertEqual(select_device(torch)[0], "cpu")
+        self.assertIn("fallback", select_device(torch)[1])
+        with self.assertRaisesRegex(RuntimeError, "Requested CUDA"):
+            select_device(torch, "cuda")
+        torch.cuda.is_available.reset_mock()
+        self.assertEqual(select_device(torch, "cpu")[0], "cpu")
+        torch.cuda.is_available.assert_not_called()
+
+    def test_cuda_probe_catches_incompatible_build(self):
+        torch = Mock()
+        torch.cuda.is_available.return_value = True
+        torch.ones.side_effect = RuntimeError("no kernel image available")
+        self.assertIn("no kernel image", select_device(torch)[1])
+        torch.ones.side_effect = None
+        torch.ones.return_value = MagicMock()
+        self.assertEqual(select_device(torch)[0], "cuda")
+        torch.cuda.synchronize.assert_called_once()
+
+    def test_worker_library_threads_are_limited(self):
+        with patch.dict(os.environ, {"OMP_NUM_THREADS": "32"}):
+            limit_cpu_threads()
+            self.assertEqual(os.environ["OMP_NUM_THREADS"], "1")
+            self.assertEqual(os.environ["OPENBLAS_NUM_THREADS"], "1")
+
+    def test_cli_defaults_to_unbounded(self):
+        self.assertIsNone(argument_parser().parse_args([]).steps)
+        self.assertEqual(argument_parser().parse_args(["--steps", "512"]).steps, 512)
+
+
+class LifecycleTests(unittest.TestCase):
+    def test_stop_file_and_signal_handlers_restore(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/"stop"
+            stop = StopRequest(path)
+            previous = signal.getsignal(signal.SIGINT)
+            with stop.signals():
+                self.assertFalse(stop.requested())
+                signal.raise_signal(signal.SIGINT)
+                self.assertTrue(stop.requested())
+                self.assertEqual(stop.reason, "SIGINT")
+            self.assertEqual(signal.getsignal(signal.SIGINT), previous)
+            stop = StopRequest(path)
+            path.touch()
+            self.assertTrue(stop.requested())
+
+    def test_continuous_loop_does_not_inherit_chunk_budget(self):
+        agent = SimpleNamespace(num_timesteps=0, n_steps=2, n_envs=2)
+        stop = StopRequest()
+        calls = []
+
+        def learn(**kwargs):
+            calls.append(kwargs)
+            agent.num_timesteps += 4
+            if len(calls) == 3:
+                stop.reason = "UI"
+
+        agent.learn = learn
+        session = Mock()
+        session.evaluation_due.return_value = False
+        session.checkpoint_due.return_value = True
+        train_continuously(agent, session, stop, "callback", Mock())
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all(call["reset_num_timesteps"] is False for call in calls))
+        self.assertEqual(session.save.call_count, 5)  # initial, each chunk, final
+
+    def test_preexisting_stop_and_training_failure_both_save(self):
+        agent = Mock(num_timesteps=0, n_steps=2, n_envs=1)
+        stop = StopRequest()
+        stop.reason = "stop file"
+        session = Mock()
+        train_continuously(agent, session, stop, Mock(), Mock())
+        agent.learn.assert_not_called()
+        self.assertEqual(session.save.call_count, 2)
+        stop.reason = None
+        agent.learn.side_effect = RuntimeError("worker crashed")
+        with self.assertRaisesRegex(RuntimeError, "worker crashed"):
+            train_continuously(agent, session, stop, Mock(), Mock())
+        self.assertEqual(session.save.call_count, 4)
+
+    def test_failed_atomic_save_preserves_previous_checkpoint(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/"policy.ppo.zip"
+            path.write_bytes(b"previous")
+
+            def failing_save(temporary):
+                temporary.write_bytes(b"incomplete")
+                raise OSError("disk full")
+
+            with self.assertRaisesRegex(OSError, "disk full"):
+                atomic_checkpoint(SimpleNamespace(save=failing_save), path)
+            self.assertEqual(path.read_bytes(), b"previous")
+
+    def test_checkpoint_intervals_and_resume_contract(self):
+        with tempfile.TemporaryDirectory() as folder:
+            agent = SimpleNamespace(num_timesteps=100)
+            path = Path(folder)/"policy.json"
+            session = TrainingSession(agent, None, path, {"commands": [1]},
+                                      checkpoint_steps=10, checkpoint_seconds=60)
+            self.assertFalse(session.checkpoint_due())
+            agent.num_timesteps = 110
+            self.assertTrue(session.checkpoint_due())
+            agent.num_timesteps = 100
+            session.saved_at -= 61
+            self.assertTrue(session.checkpoint_due())
+            session.state["best_score"] = 12
+            resumed = TrainingSession(agent, None, path, {"commands": [1]}, resume=True)
+            self.assertEqual(resumed.state["best_score"], 12)
+            with self.assertRaisesRegex(ValueError, "contract changed"):
+                TrainingSession(agent, None, path, {"commands": [2]}, resume=True)
+
+
+class EvaluationTests(unittest.TestCase):
+    def environment(self):
+        env = SimpleNamespace(commands=((1, 0, 0), (0, 1, 1)), max_steps=3)
+        env.reset = Mock(return_value=("observation", {}))
+        env.step = Mock(return_value=("observation", 2., True, False, {}))
+        return env
+
+    def test_exact_shared_coverage_reward_and_fixed_seeds(self):
+        env = self.environment()
+        agent = Mock()
+        agent.predict.return_value = ("action", None)
+        result = evaluate(agent, env, StopRequest(), seed=42, episodes=2)
+        self.assertEqual(result["mean_return"], 2)
+        self.assertEqual(result["termination_rate"], 1)
+        self.assertEqual(result["commands_evaluated"], 2)
+        self.assertEqual([call.kwargs for call in env.reset.call_args_list], [
+            {"seed": seed, "options": {"command": command}}
+            for command in env.commands for seed in (42, 43)])
+        self.assertTrue(all(call.kwargs["deterministic"] for call in agent.predict.call_args_list))
+
+    def test_partial_evaluation_is_not_eligible(self):
+        stop = StopRequest()
+        agent = Mock()
+        agent.predict.return_value = ("action", None)
+        env = self.environment()
+        result = evaluate(agent, env, stop,
+                          heartbeat=lambda: setattr(stop, "reason", "SIGINT"))
+        self.assertIsNone(result)
+        self.assertEqual(env.step.call_count, 1)
+
+    @unittest.skipUnless(HAS_RL, "Optional RL dependencies required")
+    def test_best_selection_and_resume_keep_latest_distinct(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch("simulation.policy.export_policy") as export, \
+                patch("simulation.training_runtime.atomic_checkpoint") as save:
+            agent = SimpleNamespace(num_timesteps=100)
+            output = Path(folder)/"policy.json"
+            session = TrainingSession(agent, None, output, {"commands": []})
+            self.assertTrue(session.record_evaluation({"mean_return": 10}))
+            self.assertFalse(session.record_evaluation({"mean_return": 9}))
+            self.assertFalse(session.record_evaluation(None))
+            self.assertEqual(export.call_count, 1)
+            self.assertEqual(export.call_args.args[2], session.best)
+            session.save()
+            self.assertEqual(export.call_args.args[2], output)
+            self.assertEqual(save.call_args.args[1], session.checkpoint)
+            resumed = TrainingSession(agent, None, output, {"commands": []}, resume=True)
+            self.assertFalse(resumed.record_evaluation({"mean_return": 10}))
+            self.assertTrue(resumed.record_evaluation({"mean_return": 11}))
+            with self.assertRaises(ValueError):
+                resumed.record_evaluation({"mean_return": float("nan")})
+            save.side_effect = OSError("disk full")
+            with self.assertRaisesRegex(OSError, "disk full"):
+                resumed.record_evaluation({"mean_return": 12})
+            self.assertEqual(resumed.state["best_score"], 11)
+
+
+def failing_factory():
+    raise RuntimeError("intentional startup failure")
+
+
+def failing_step_factory():
+    import gymnasium as gym
+
+    class BrokenEnv(gym.Wrapper):
+        def step(self, action):
+            raise RuntimeError("intentional step failure")
+
+    return BrokenEnv(gym.make("CartPole-v1"))
+
+
+@unittest.skipUnless(HAS_RL, "Optional RL dependencies required")
+class SpawnIntegrationTests(unittest.TestCase):
+    def test_startup_and_worker_failures_surface_and_cleanup(self):
+        from simulation.rollouts import RolloutEnvs
+
+        limit_cpu_threads()
+        with self.assertRaisesRegex(RuntimeError, "Rollout worker 0"):
+            RolloutEnvs([failing_factory], timeout=30)
+        env = RolloutEnvs([failing_step_factory], timeout=30)
+        try:
+            env.reset()
+            with self.assertRaisesRegex(RuntimeError, "Rollout worker 0"):
+                env.step([0])
+        finally:
+            env.close()
+        self.assertFalse(any(process.is_alive() for process in env.processes))
+
+    def test_worker_timeout_is_explicit(self):
+        from simulation.rollouts import CheckedConnection
+
+        pipe = Mock()
+        pipe.poll.return_value = False
+        with self.assertRaisesRegex(RuntimeError, "worker 3 timed out"):
+            CheckedConnection(pipe, 3, .01).recv()
+
+    def test_real_parallel_periodic_save_evaluation_and_continuous_resume_stop(self):
+        from simulation.resources import available_cpus
+        from simulation.training import CommandSampler
+
+        if available_cpus() < 3:
+            self.skipTest("Two workers require three available CPUs")
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)/"walk.json"
+            stop = Path(folder)/"stop"
+            environment = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+            base = [sys.executable, "-m", "simulation.train", "--output", str(output),
+                    "--device", "cpu", "--checkpoint-steps", "512", "--eval-steps", "1024",
+                    "--eval-episodes", "1", "--motions", "forward_backward",
+                    "--speed-levels", "fast", "--stop-file", str(stop)]
+            result = subprocess.run(base + ["--workers", "2", "--steps", "2048"],
+                                    env=environment, capture_output=True, text=True, timeout=150)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("workers=2", result.stdout)
+            history = output.with_name(output.name + ".evaluations.jsonl")
+            rows = [json.loads(line) for line in history.read_text().splitlines()]
+            self.assertEqual([row["training_steps"] for row in rows], [1024, 2048])
+            probes = CommandSampler(("forward_backward",), ("fast",)).evaluation_commands()
+            self.assertEqual(rows[0]["commands_evaluated"], len(probes))
+            self.assertTrue(output.with_name("walk.best.json").exists())
+            self.assertIn("at 1024 steps", result.stdout)
+            with (Path(folder)/"resume.log").open("w+") as log:
+                process = subprocess.Popen(base + ["--workers", "1", "--resume"],
+                                           env=environment, stdout=log, stderr=subprocess.STDOUT)
+                try:
+                    deadline = time.monotonic() + 120
+                    while time.monotonic() < deadline and process.poll() is None:
+                        if json.loads(output.read_text())["training_steps"] >= 2560:
+                            break
+                        time.sleep(.1)
+                    stop.touch()
+                    process.wait(timeout=60)
+                    log.seek(0)
+                    logs = log.read()
+                    self.assertEqual(process.returncode, 0, logs)
+                    self.assertIn("Resuming latest PPO checkpoint", logs)
+                    self.assertIn('"total": null', logs)
+                    self.assertGreaterEqual(json.loads(output.read_text())["training_steps"], 2560)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
+            from stable_baselines3 import PPO
+            checkpoint = PPO.load(output.with_name(output.name + ".ppo.zip"), device="cpu")
+            self.assertEqual(checkpoint.num_timesteps, json.loads(output.read_text())["training_steps"])
+            best = json.loads(output.with_name(output.name + ".best-evaluation.json").read_text())
+            rows = [json.loads(line) for line in history.read_text().splitlines()]
+            self.assertEqual(best["mean_return"], max(row["mean_return"] for row in rows))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -4,8 +4,8 @@
   <link name="front_right_11_link">
     <inertial>
       <origin xyz="-0.0668309543925347 -1.07055895468E-08 -0.0007093485166609" rpy="0 0 0" />
-      <mass value="0.069488663468578862" />
-      <inertia ixx="6.9616579713760308E-06" ixy="1.8167266323105661E-12" ixz="8.9300299158682793E-07" iyy="1.6498351864576498E-05" iyz="1.3770250954583495E-12" izz="1.896642500791597E-05" />
+      <mass value="0.0297155107572088" />
+      <inertia ixx="2.97702117166168e-06" ixy="7.7688873394065305e-13" ixz="3.8187581510640215e-07" iyy="7.0552076818936283e-06" iyz="5.8885870003157668e-13" izz="8.1106324142119428e-06" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -26,8 +26,8 @@
   <link name="front_right_12_link">
     <inertial>
       <origin xyz="-0.0188686106793472 0.00185156920819329 -0.00340163463424928" rpy="0 0 0" />
-      <mass value="0.11684589515062475" />
-      <inertia ixx="0.00011189508873157074" ixy="1.0738205622252409E-06" ixz="2.1866035366987236E-07" iyy="3.4182685249362535E-05" iyz="-2.3178196474609708E-05" izz="9.8426908179508589E-05" />
+      <mass value="0.049966933899284152" />
+      <inertia ixx="4.7849815306712858e-05" ixy="4.5919902434941352e-07" ixz="9.3505958631514569e-08" iyy="1.4617577897393521e-05" iyz="-9.9117167073648095e-06" izz="4.2090402992561778e-05" />
     </inertial>
     <visual>
       <origin xyz="0.02145 -1.5959455979e-16 0.0515" rpy="3.14159265359 -1.57079632679 0" />
@@ -48,8 +48,8 @@
   <link name="front_right_joint_13_link">
     <inertial>
       <origin xyz="0.0262146247096934 0.0108079014002521 -0.0155462242636584" rpy="0 0 0" />
-      <mass value="0.012757788768202268" />
-      <inertia ixx="4.1953778019178287E-06" ixy="-1.6541589495189869E-07" ixz="2.8932178088336515E-07" iyy="2.8150355478444766E-06" iyz="1.2236865835445733E-06" izz="1.6590927723596656E-06" />
+      <mass value="0.0054556267232155654" />
+      <inertia ixx="1.7940738529215787e-06" ixy="-7.0736974356674766e-08" ixz="1.2372297959108051e-07" iyy="1.2037966328381373e-06" iyz="5.2328638977511932e-07" izz="7.0947959945371039e-07" />
     </inertial>
     <visual>
       <origin xyz="0.08925 -8.3494115226e-05 -0.055064149755" rpy="1.5707963268 1.5707889804 1.5707963268" />
@@ -70,8 +70,8 @@
   <link name="front_right_leg_link">
     <inertial>
       <origin xyz="0.0359929727531 -0.0816295847925 -0.030373328111" rpy="-1.10211827e-11 -2.16937579012e-12 3.62499899213e-11" />
-      <mass value="0.058138734521201316" />
-      <inertia ixx="1.3445628715702212E-05" ixy="-1.9767899034063193E-06" ixz="-1.4583934363042477E-07" iyy="6.0237458841029412E-06" iyz="-2.8680777416845726E-07" izz="1.6743108731713807E-05" />
+      <mass value="0.024861928620291487" />
+      <inertia ixx="5.7497684484829514e-06" ixy="-8.4533676008855266e-07" ixz="-6.2365432980787584e-08" iyy="2.5759408324019956e-06" iyz="-1.2264791223690236e-07" izz="7.1598733202190533e-06" />
     </inertial>
     <visual>
       <origin xyz="0.01527 0.0911 0.03975" rpy="0 0 0" />
@@ -94,14 +94,14 @@
     <parent link="base" />
     <child link="front_right_11_link" />
     <axis xyz="1 0 0" />
-    <limit effort="2" velocity="3" />
+    <limit effort="1.8" velocity="10.1578162466" />
   </joint>
   <joint name="front_right_12" type="continuous">
     <origin xyz="-0.0554999999999997 0 -0.0229500000000014" rpy="3.14159265358979 -1.5707963267949 0" />
     <parent link="front_right_11_link" />
     <child link="front_right_12_link" />
     <axis xyz="1 0 0" />
-    <limit effort="2" velocity="3" />
+    <limit effort="1.8" velocity="10.1578162466" />
   </joint>
   <joint name="front_right_joint_13" type="continuous">
     <!-- Right crank: reverse logical angle direction about the existing 0.55 rad pose. -->
@@ -109,7 +109,7 @@
     <parent link="front_right_12_link" />
     <child link="front_right_joint_13_link" />
     <axis xyz="1 0 0" />
-    <limit effort="2" velocity="3" />
+    <limit effort="1.8" velocity="10.1578162466" />
   </joint>
   <joint name="front_right_leg" type="continuous">
     <origin xyz="-0.0183000000001 0.0911 0.0362500000002" rpy="3.14159265359 -1.57079632679 0" />

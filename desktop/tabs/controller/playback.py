@@ -255,6 +255,9 @@ class ControllerPlayback(QObject):
             self.stop(f"Sequence failed: {error}")
 
     def position_published(self, command_id, stamp):
+        if self.owner is not None and command_id not in self.pending:
+            self.stop("Playback stopped: another motion publisher took control")
+            return
         if self.owner is not None and command_id in self.pending:
             # Both this barrier and telemetry stamps belong to the WSL ROS
             # clock. Windows wall time can drift from it after suspend/resume.

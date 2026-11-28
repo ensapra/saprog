@@ -12,7 +12,8 @@ checkout. Source code and configuration take precedence when behavior changes.
 - [IMU](imu.md): serial input, topics, estimation and limitations.
 - [DYNAMIXEL](../ros2/saprog_dynamixel/README.md): servo configuration and ROS interfaces.
 - [Robot description](../urdf/README.md): model assets, joint mapping and approximations.
-- [Simulation](../ros2/saprog_simulation/README.md): Gazebo tab, gravity and performance settings.
+- [MuJoCo simulation](mujoco-simulation.md): native physics, controller replay and walking-policy training.
+- [Legacy Gazebo simulation](../ros2/saprog_simulation/README.md): passive ROS physics backend.
 - [Simulation motion replay plan](simulation-motion-replay-plan.md): staged implementation,
   AX-18A assumptions, replay behavior and acceptance checks.
 - [Single-leg test](single-leg-test.md): URDF calibration, sequence preview and vertical motion.
@@ -20,5 +21,5 @@ checkout. Source code and configuration take precedence when behavior changes.
 
 The desktop ROS worker currently supports Windows with WSL. The Qt shell and
 local document editing can run without ROS; the ROS executables can also be
-started directly in Linux. The Simulation tab uses Gazebo Harmonic through WSL.
+started directly in Linux. MuJoCo simulation runs natively; legacy Gazebo uses WSL.
 There is no ROS timeline action or IMU calibration/zeroing service.

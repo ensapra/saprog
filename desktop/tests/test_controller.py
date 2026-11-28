@@ -36,6 +36,7 @@ def dispose(obj):
 
 
 class FakeManager(QObject):
+    status_changed = Signal(str, str)
     command_result = Signal(str, bool, str)
     position_published = Signal(str, object)
     message_received = Signal(str, object)
@@ -82,6 +83,7 @@ class FakeManager(QObject):
 
 
 class FakeMonitor(QObject):
+    axes_changed = Signal(object)
     devices_changed = Signal(object)
     selected_changed = Signal(object)
     inputs_changed = Signal(object)
@@ -96,7 +98,7 @@ class FakeMonitor(QObject):
     def select(self, instance):
         self.inputs_changed.emit(set())
         self.selected_changed.emit({
-            "id": instance, "name": "Test gamepad", "guid": f"guid-{instance}",
+            "id": instance, "name": "Test gamepad", "guid": f"guid-{instance}", "axis_count": 2,
             "controls": [(f"button:{i}", f"Button {i + 1}") for i in range(3)],
         } if instance is not None else None)
 

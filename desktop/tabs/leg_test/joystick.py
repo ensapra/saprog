@@ -63,14 +63,14 @@ class CartesianJoystick(QObject):
     def _rebase(self, measured):
         self.pose = dict(measured)
         if self.hardware and self.x1_centered:
-            self.pose[self.x1] = 0.
+            self.pose.update(dict.fromkeys(self.x1_servos, 0.))
         self.target = self.model.foot_position(self.pose)
         self.target[1-self.horizontal] = self.origin[1-self.horizontal]
         self._clear_motion()
 
     def start(self, model, seed, *, axes=(0, 1), horizontal=0, reverse=(False, False),
               speed=.01, deadzone=.15, hardware=False, enable_button="button:0",
-              servo_speed=100, torque=300, enable_button_name=None):
+              servo_speed=100, torque=300, enable_button_name=None, require_button=True):
         self.stop()
         if not self._sample_input():
             raise ValueError("Detect and select a connected controller first")
@@ -85,24 +85,31 @@ class CartesianJoystick(QObject):
             raise ValueError("Choose a speed up to 50 mm/s and a dead zone below 1")
         if any(not math.isfinite(v) or abs(v) > 1.001 for v in self.axes):
             raise ValueError("Controller returned invalid stick values")
-        if hardware and (self.manager is None or not enable_button):
-            raise ValueError("Live control needs ROS and a hold-to-move button")
-        x1 = model.mappings[0].servo
-        if hardware and not model.bounds[x1][0] <= 0 <= model.bounds[x1][1]:
-            raise ValueError(f"Live control needs {x1} at 0 rad, outside its current EEPROM limits")
+        if hardware and self.manager is None:
+            raise ValueError("Live control needs ROS")
+        if hardware and require_button and not enable_button:
+            raise ValueError("Live control needs a hold-to-move button")
+        x1_servos = getattr(model, "x1_servos", (model.mappings[0].servo,))
+        for x1 in x1_servos:
+            if hardware and not model.bounds[x1][0] <= 0 <= model.bounds[x1][1]:
+                raise ValueError(f"Live control needs {x1} at 0 rad, outside its current EEPROM limits")
         if not hardware and not model.in_limits(seed):
             raise ValueError("Start from a pose inside current hardware limits")
         self.model, self.pose = model, dict(seed)
         self.axis_indices, self.horizontal, self.reverse = axes, horizontal, reverse
         self.speed, self.deadzone, self.hardware = speed, deadzone, hardware
-        self.x1, self.x1_centered, self.x1_commanded = x1, False, False
+        self.x1_servos = x1_servos
+        self.x1 = x1_servos[0] if x1_servos else None
+        self.x1_centered, self.x1_commanded = False, False
         self.enable_button = enable_button
+        self.require_button = require_button
         button_name = enable_button_name or (
             f"Button {int(enable_button[7:])+1}"
             if isinstance(enable_button, str) and enable_button.startswith("button:")
             and enable_button[7:].isdigit() else "the selected button"
         )
-        self.hold_instruction = f"Hold {button_name} on your controller with the stick centered"
+        self.hold_instruction = (f"Hold {button_name} on your controller with the stick centered"
+                                 if require_button else "Keep the stick centered to begin")
         self.servo_speed, self.torque = servo_speed, torque
         self.feedback.clear()
         self.ready = not hardware
@@ -161,8 +168,12 @@ class CartesianJoystick(QObject):
 
     def _center_x1(self, measured, direction, now):
         """Center x1 under the held button before accepting X/Z input."""
+        if not self.x1_servos:
+            return False
+        error = max(abs(measured[s]) for s in self.x1_servos)
+        label = ", ".join(self.x1_servos)
         if self.x1_centered:
-            if abs(measured[self.x1]) <= AX_TICK_RADIANS+1e-9:
+            if error <= AX_TICK_RADIANS+1e-9:
                 return False
             self.x1_centered = self.x1_commanded = False
         self._clear_motion()
@@ -171,29 +182,33 @@ class CartesianJoystick(QObject):
             if now-self.sent_at > 1:
                 self.stop("Joystick stopped: x1 command acknowledgement timed out")
             return True
-        if not self.x1_commanded and abs(measured[self.x1]) > 1e-9:
+        if not self.x1_commanded and error > 1e-9:
             if np.any(direction):
-                self.status_changed.emit(f"Center the stick while holding the controller button to set {self.x1} to 0 rad")
+                self.status_changed.emit(
+                    f"Center the stick while holding the controller button to set {label} to 0 rad"
+                    if self.require_button else
+                    f"Center the stick to set {label} to 0 rad"
+                )
                 return True
             try:
-                self._publish({self.x1: 0.}, now)
+                self._publish(dict.fromkeys(self.x1_servos, 0.), now)
             except (RuntimeError, ValueError) as error:
-                self.stop(f"Could not center {self.x1}: {error}")
+                self.stop(f"Could not center {label}: {error}")
                 return True
             self.x1_commanded = True
             rate = self.servo_speed*(.111*2*math.pi/60)
-            self.x1_deadline = now + max(3., abs(measured[self.x1])/rate+2)
-            self.status_changed.emit(f"Moving {self.x1} to 0 rad; keep the controller button held")
+            self.x1_deadline = now + max(3., error/rate+2)
+            self.status_changed.emit(f"Moving {label} to 0 rad; keep the controller button held")
             return True
-        if abs(measured[self.x1]) > AX_TICK_RADIANS+1e-9:
+        if error > AX_TICK_RADIANS+1e-9:
             if now > self.x1_deadline:
-                self.stop(f"Joystick stopped: {self.x1} did not reach 0 rad")
+                self.stop(f"Joystick stopped: {label} did not reach 0 rad")
             else:
-                self.status_changed.emit(f"Waiting for {self.x1} to reach 0 rad")
+                self.status_changed.emit(f"Waiting for {label} to reach 0 rad")
             return True
         self.x1_centered = True
         self.pose = dict(measured)
-        self.pose[self.x1] = 0.
+        self.pose.update(dict.fromkeys(self.x1_servos, 0.))
         self.target = self.model.foot_position(self.pose)
         self.origin = self.target.copy()
         return False
@@ -264,7 +279,7 @@ class CartesianJoystick(QObject):
                 self.target = self.model.foot_position(measured)
                 self.origin = self.target.copy()
                 self.ready = True
-            if self.enable_button not in self.pressed:
+            if self.require_button and self.enable_button not in self.pressed:
                 self._cancel_pending()
                 self.neutral = False
                 if not self.x1_centered:
@@ -323,7 +338,7 @@ class CartesianJoystick(QObject):
         try:
             pose, target = self.model.cartesian_jog(
                 displacement, seed, target=reference, max_joint_step=max_joint_step,
-                fixed={self.x1: 0.} if self.hardware else None,
+                fixed=dict.fromkeys(self.x1_servos, 0.) if self.hardware else None,
             )
         except (ValueError, np.linalg.LinAlgError) as error:
             self.status_changed.emit(f"Foot held at motion boundary: {error}")

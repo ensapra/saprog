@@ -1,5 +1,11 @@
 # Single-leg URDF and joystick foot control
 
+For full-robot physics, existing controller animations and walking-policy training,
+see [MuJoCo simulation](mujoco-simulation.md). It shares the Controller shoulder/crank
+calibration described below and preserves the source URDF relationships. Controller
+now has an explicit simulation/physical destination; Single Leg Test remains a
+separate hardware/kinematic tool.
+
 The desktop **Single Leg Test** loads
 [front_right.urdf](../urdf/urdf/front_right.urdf), a single-leg extraction of
 the repository robot with its CAD meshes. Selecting another leg extracts that
@@ -106,6 +112,69 @@ the solved target pose. Physical straightness
 still depends on calibration and servo tracking. Existing button/sequence mappings
 in the **Controller** tab remain independent; avoid assigning those actions to the
 same stick directions or enable button while using live joystick control.
+
+## Move all legs from Controller
+
+In **Controller**, choose your gamepad and assign leg movements in the ordinary
+**Action** dropdown beside any input. There is no separate leg-control panel,
+start button or hold-to-enable button. For example, assign **Axis 2 -** to
+**Legs up**, **Axis 2 +** to **Legs down**, **Axis 1 -** to **Legs left** and
+**Axis 1 +** to **Legs right**. Mappings are saved per controller type.
+
+| Action | All feet move relative to the robot body |
+| --- | --- |
+| Legs up / Legs down | Positive / negative base Z |
+| Legs left / Legs right | Positive / negative base Y |
+| Legs forward / Legs backward | Positive / negative base X |
+
+Center the mapped axes once after selecting a controller or changing mappings,
+then move the stick. The selected direction acts continuously while deflected.
+The first 15% is a dead zone; greater deflection increases foot speed up to
+10 mm/s. Combined directions are capped at that same total speed, and opposite
+directions cancel. Buttons and D-pad directions can also be assigned leg actions
+and move while pressed. Centering or releasing holds the current foot targets.
+Feet moving upward relative to the body can lower a standing robot's body.
+
+This uses the bundled full-robot URDF, foot points, knee coupling and default
+servo mapping from Single Leg Test, with Controller hardware corrections:
+left cranks (33/43) use
+`q_joint = 1.1 - servo_radians`. This reverses their model direction about the
+existing 0.55 rad reference pose to match the reported hardware direction.
+All x1 hips, all x2 shoulders (12/22/32/42), and right cranks 13/23 use
+the identity mapping, `q_joint = servo_radians`. The shoulders' former
+`1.1 - servo_radians` correction reversed rest and newStand, whose crank targets
+are identical. Removing that reflection corrects the shoulder swing on all legs.
+The URDF already reverses the right crank axes and knee coupling; reflecting
+those cranks again reversed the saved rest/stand poses. With the corrected mapping,
+increasing logical crank angles folds every leg, matching rest (0.75 rad) versus
+stand (0.4 rad). Raw encoder directions are not changed.
+These corrections apply to both feedback and inverse kinematics; commands and
+limits remain in logical servo radians. Custom tuning in Single Leg Test is not imported.
+The existing **Servo speed** and **Torque** fields apply to both snapshots and
+leg actions. Motion starts from fresh measurements of all twelve servos, without
+first centering the x1 joints: all three joints per leg participate in XYZ
+movement. Fresh feedback and current EEPROM limits are required. Every update
+commands all legs together; any leg reaching its travel or speed limit shortens
+the shared step.
+
+**Stop motion**, leaving Controller, controller loss, stale feedback, changed
+limits, failed commands, another position publisher or Release all torque stops
+leg control. Center the mapped inputs before starting a new movement after a
+stop. Snapshot, sequence and torque actions use the same mappings and take
+control when pressed. A new leg movement can likewise replace playback. Mapped
+torque-off actions take priority over simultaneous movement and block it while
+held. Unpublished leg targets are cancelled; already published targets may finish.
+
+For a prepared starting pose, map a **Snapshot** action to
+[VerticalJogReady.json](../snapshots/VerticalJogReady.json), apply it, and wait
+for the robot to arrive before using **Legs up/down**. It places the modeled feet
+at base X = +/-90 mm and Z = -120 mm, with all four x1 joints at zero and each
+side's Y set by its mounting geometry. It uses the Controller shoulder and crank corrections
+above. A model check covers 20 mm upward and downward with fixed foot X/Y.
+Live EEPROM limits are still checked when applying the snapshot. This is a
+starting pose, not a stored trajectory; physical straightness depends on the
+servo mapping, linkage calibration and tracking, and is not guaranteed by the
+snapshot alone.
 
 ## Calibrate the tracked foot
 

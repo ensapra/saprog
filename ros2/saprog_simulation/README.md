@@ -1,5 +1,9 @@
 # Saprog Gazebo simulation
 
+This passive backend is available for direct ROS use. The desktop uses MuJoCo.
+For active motor simulation, Controller replay and reinforcement learning, use
+the new native [MuJoCo backend](../../docs/mujoco-simulation.md).
+
 The desktop **Simulation** tab starts this ROS 2 Python supervisor on demand in
 the existing WSL bridge. Opening the tab does not start Gazebo. The supervisor
 imports the selected URDF with the installed SDFormat converter and owns one

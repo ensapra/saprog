@@ -1,5 +1,9 @@
 # Simulation motion replay implementation plan
 
+Update: active motor simulation, shared Controller replay and walking-policy
+training now use the native [MuJoCo backend](mujoco-simulation.md). The Gazebo
+stages below describe the earlier plan and remaining work for that passive backend.
+
 Status: Stage 1 started. Explicit versioned offline bounds profiles, visible
 provenance, supervisor validation and per-session resolved input capture are
 implemented. The Simulation tab no longer requests live EEPROM limits. Full
@@ -19,7 +23,7 @@ failure.
 | Item | Starting point |
 | --- | --- |
 | Robot | Four legs, twelve driven servo joints and four coupled knee joints |
-| Geometry and mass properties | Use the full [robot URDF](../urdf/urdf/URDF.urdf), including link masses, centres of mass and inertia tensors; total model mass is approximately 1.39 kg |
+| Geometry and mass properties | Use the mass-calibrated [robot URDF](../urdf/urdf/URDF.urdf): 1.473 kg total, 1.033 kg base and approximately 0.110 kg per leg; CAD centres of mass retained and inertia scaled with mass |
 | Actuators | DYNAMIXEL AX-18A |
 | Power | Cable supply providing nominal 12 V with a combined 12 A current rating for the servo bus |
 | Structure | Plastic robot components, using the existing rigid link model |
@@ -40,6 +44,9 @@ masses.
 
 Autonomous gait generation, balance control, reinforcement learning, complex
 terrain and detailed thermal or electrical simulation are later extensions.
+An IMU is optional for desktop operation and motion playback. Its absence must
+not block servo control, animation playback or simulation work, and does not
+require synthetic sensor data or a special operating mode.
 Existing motions may fall over in a physically simulated environment; successful
 replay means executing their intended commands and reporting the result, not
 guaranteeing balance.

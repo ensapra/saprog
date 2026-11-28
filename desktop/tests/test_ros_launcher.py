@@ -2,6 +2,7 @@
 
 import os
 import shutil
+from subprocess import run as subprocess_run
 import sys
 import tempfile
 import unittest
@@ -90,6 +91,44 @@ class RosLauncherTests(unittest.TestCase):
         self.assertEqual(self.run_launcher(), 0)
         self.assertFalse(self.helper_calls.exists())
         self.assertEqual(self.output.read_text().splitlines()[-1], "/dev/pts/9")
+
+    def test_optional_imu_probe_distinguishes_absence_from_failure(self):
+        with patch.object(wsl_bridge.subprocess, "run", side_effect=lambda args, **kwargs: subprocess_run(
+            [_BASH, shell_path(args[1]), *args[2:]], **kwargs,
+        )):
+            self.assertEqual(wsl_bridge.prepare_imu(str(self.workspace)), "/dev/ttyACM7")
+            helper = self.root / "scripts" / "ensure_imu_usb.bash"
+            helper.write_text("exit 2\n", encoding="utf-8")
+            with self.assertRaises(wsl_bridge.ImuNotConnected):
+                wsl_bridge.prepare_imu(str(self.workspace))
+            helper.write_text("printf 'permission denied' >&2; exit 1\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "permission denied"):
+                wsl_bridge.prepare_imu(str(self.workspace))
+
+    def test_prepared_port_skips_second_attachment(self):
+        with patch.object(wsl_bridge, "ros_shell", side_effect=lambda _, cmd: [_BASH, "-c", cmd]):
+            process = wsl_bridge.launch_node(
+                str(self.workspace), "saprog_imu", "imu_publisher_node", imu_device="/dev/ttyACM7",
+            )
+        self.addCleanup(lambda: process.kill() if process.poll() is None else None)
+        self.assertEqual(process.wait(timeout=10), 0)
+        self.assertFalse(self.helper_calls.exists())
+        self.assertEqual(self.output.read_text().splitlines()[-1], "/dev/ttyACM7")
+
+    def test_real_usb_helper_returns_quiet_absence_only_when_optional(self):
+        helper = Path(__file__).resolve().parents[2] / "scripts" / "ensure_imu_usb.bash"
+        command = (
+            'usbipd.exe() { printf "Connected:\\n"; }; '
+            'export WSL_DISTRO_NAME=Test; '
+            'unset SAPROG_IMU_USB_BUSID SAPROG_IMU_USB_HARDWARE_ID; '
+            f'source "{shell_path(helper)}"'
+        )
+        optional = subprocess_run([_BASH, "-c", command + " --optional"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(optional.returncode, 2, optional.stderr)
+        self.assertEqual(optional.stdout + optional.stderr, "")
+        required = subprocess_run([_BASH, "-c", command], capture_output=True, text=True, timeout=10)
+        self.assertEqual(required.returncode, 1)
+        self.assertIn("No connected USB device", required.stderr)
 
     def test_attachment_failure_does_not_launch_node(self):
         os.environ["TEST_HELPER_FAIL"] = "1"

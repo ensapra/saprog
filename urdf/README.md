@@ -41,7 +41,27 @@ adds motor stops and derived mimic ranges only to its temporary import copy.
 This is a kinematic approximation; mimic tags do not enforce a
 closed mechanical linkage or establish valid contact dynamics.
 
+## Mass calibration
+
+The full URDF models the reported **1.473 kg** total as **1.033 kg on the base**
+and **0.110 kg per leg**. The base mass is the remainder after assigning the
+approximate leg weights. Each leg's mass is distributed among its four links in
+the original CAD proportions. Each link's six inertia components are scaled by
+the same factor as its mass; CAD centres of mass are retained. This is a mass
+calibration, not a new measurement of the inertia tensors or base centre of mass.
+No extra servo masses are added.
+
+The single-leg URDF uses the same calibrated front-right link masses and inertias.
+Its empty base remains a fixed reference with no chassis mass. Joint origins,
+axes, parent/child relationships and knee mimic constraints are unchanged.
+
 ## Live servo limits
+
+Driven-joint effort and velocity endpoints match the
+[DYNAMIXEL AX-18A specification](https://emanual.robotis.com/docs/en/dxl/ax/ax-18a/)
+at 12 V: **1.8 N m stall torque** and **97 rpm (10.1578162466 rad/s) no-load speed**.
+These are separate performance endpoints; stall torque is not a continuous rating.
+Only the twelve driven joints use those motor limits; knee mimic joints are passive.
 
 The old `config/measured_servo_limits.json` cache was removed. Limits are read
 from servo EEPROM through the existing serial-port owner and shared in memory by

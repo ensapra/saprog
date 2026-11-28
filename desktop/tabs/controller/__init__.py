@@ -3,7 +3,9 @@
 import json
 from pathlib import Path
 
+import numpy as np
 from controller_input import ControllerMonitor
+from controller_input.policy_control import velocity_command
 from PySide6.QtCore import QSettings, QTimer
 from PySide6.QtWidgets import (
     QApplication,
@@ -16,12 +18,16 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
+from simulation.policy import POLICY_COMMANDS
 from widgets.controller_selector import ControllerSelector
 
+from .leg_lift import LEG_DIRECTIONS, AllLegModel, MappedLegJoystick
 from .playback import ControllerPlayback
+from .policy_panel import PolicyControlPanel
 
 TAB_TITLE = "Controller"
 TAB_ORDER = 40
@@ -34,11 +40,22 @@ class ControllerTab(QWidget):
         ("Unmapped", ""), ("Torque on", "torque_on"), ("Torque off", "torque_off"),
         ("Snapshot", "snapshot"), ("Sequence (hold to repeat)", "sequence"),
         ("Sequence (one shot)", "sequence_once"),
+        ("Policy forward (hold)", "policy_forward"),
+        ("Policy backward (hold)", "policy_backward"),
+        ("Policy left (hold)", "policy_left"), ("Policy right (hold)", "policy_right"),
+        ("Policy turn left (hold)", "policy_turn_left"),
+        ("Policy turn right (hold)", "policy_turn_right"),
+        ("Legs up", "legs_up"), ("Legs down", "legs_down"),
+        ("Legs left", "legs_left"), ("Legs right", "legs_right"),
+        ("Legs forward", "legs_forward"), ("Legs backward", "legs_backward"),
     )
 
     def __init__(self, parent=None, *, ros_manager=None, monitor=None, settings=None,
                  snapshot_directory=None, sequence_directory=None):
         super().__init__(parent)
+        router = getattr(ros_manager, "controller_router", None)
+        if router is not None:
+            ros_manager = router
         workspace = Path(__file__).resolve().parents[3]
         self.settings = settings if settings is not None else QSettings("Saprog", "Controller")
         try:
@@ -58,6 +75,22 @@ class ControllerTab(QWidget):
         self.playback = ControllerPlayback(
             ros_manager, snapshot_directory or workspace / "snapshots", self,
         )
+        if router is not None:
+            self.playback.clock = router.clock
+        from simulation.policy_runner import PolicyRunner
+        self.policy_runner = PolicyRunner(ros_manager, self)
+        self._axes = ()
+        self._policy_armed = False
+        self.policy_timer = QTimer(self)
+        self.policy_timer.setInterval(50)
+        self.policy_timer.timeout.connect(self._policy_tick)
+        self._leg_armed = False
+        self.leg_motion = MappedLegJoystick(ros_manager, self, read_input=self._read_leg_input)
+        if router is not None:
+            self.leg_motion.clock = router.clock
+        self.leg_timer = QTimer(self)
+        self.leg_timer.setInterval(50)
+        self.leg_timer.timeout.connect(self._leg_tick)
         outer = QVBoxLayout(self)
         title = QLabel("Controller")
         title.setObjectName("title")
@@ -65,10 +98,20 @@ class ControllerTab(QWidget):
         hint = QLabel(
             "Choose a controller and map its inputs. Snapshots and torque run on press; "
             "sequences run once per press or repeat while held. "
+            "Leg actions move all feet while an input is active; axis deflection sets speed. "
             "The latest mapped press takes control."
         )
         hint.setWordWrap(True)
         outer.addWidget(hint)
+        if router is not None:
+            self.destination = QComboBox()
+            self.destination.addItem("MuJoCo simulation", "simulation")
+            self.destination.addItem("Physical robot (ROS / live EEPROM limits)", "hardware")
+            self.destination.setAccessibleName("Controller output destination")
+            outer.addWidget(self.destination)
+            self.destination.currentIndexChanged.connect(
+                lambda: self._select_target(router, self.destination.currentData()))
+            router.target_changed.connect(lambda _target: self._stop("Output destination changed"))
         self.controller_selector = ControllerSelector(self.monitor, self.settings, self)
         self.device_combo = self.controller_selector.combo
         self.controller_selector.selection_requested.connect(self._select_device)
@@ -78,6 +121,7 @@ class ControllerTab(QWidget):
         for row, (kind, folder) in enumerate((
             ("snapshot", snapshot_directory or workspace / "snapshots"),
             ("sequence", sequence_directory or workspace / "sequences"),
+            ("policy", workspace / "policies"),
         )):
             sources.addWidget(QLabel(f"{kind.capitalize()} folder"), row, 0)
             saved = self.settings.value(f"{kind}_directory", str(folder))
@@ -102,18 +146,27 @@ class ControllerTab(QWidget):
         self.torque = QSpinBox()
         self.torque.setRange(0, 1023)
         self.torque.setValue(1023)
-        for label, field in (("Snapshot speed", self.speed), ("Snapshot torque", self.torque)):
+        for label, field in (("Servo speed", self.speed), ("Torque", self.torque)):
             field.setAccessibleName(label)
             motion.addWidget(QLabel(label))
             motion.addWidget(field)
         motion.addStretch(1)
-        stop = QPushButton("Stop playback")
-        stop.clicked.connect(lambda: self._stop("Controller playback stopped"))
+        stop = QPushButton("Stop motion")
+        stop.clicked.connect(lambda: self._stop("Controller motion stopped"))
         motion.addWidget(stop)
         outer.addLayout(motion)
+        self.policy_panel = PolicyControlPanel(self)
+        self.policy_panel.changed.connect(self._save_policy_control)
+        self.policy_panel.set_device(None, {}, [])
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
-        outer.addWidget(self.scroll, 1)
+        control_tabs = QTabWidget()
+        control_tabs.addTab(self.scroll, "Directional / action bindings")
+        policy_scroll = QScrollArea()
+        policy_scroll.setWidgetResizable(True)
+        policy_scroll.setWidget(self.policy_panel)
+        control_tabs.addTab(policy_scroll, "Continuous policy control")
+        outer.addWidget(control_tabs, 1)
         self.device_status = QLabel("Detecting controllers…")
         self.device_status.setWordWrap(True)
         outer.addWidget(self.device_status)
@@ -121,7 +174,7 @@ class ControllerTab(QWidget):
         self.status_label.setWordWrap(True)
         outer.addWidget(self.status_label)
         note = QLabel(
-            "Release stops held sequences; one-shot sequences continue. "
+            "Release or center to stop leg motion and held sequences; one-shot sequences continue. "
             "A movement already sent may finish."
         )
         note.setWordWrap(True)
@@ -129,8 +182,16 @@ class ControllerTab(QWidget):
         outer.addWidget(note)
         self.monitor.selected_changed.connect(self._selected_changed)
         self.monitor.inputs_changed.connect(self._inputs_changed)
+        self.monitor.axes_changed.connect(self._axes_changed)
         self.monitor.status_changed.connect(self.device_status.setText)
         self.playback.status_changed.connect(self.status_label.setText)
+        self.policy_runner.status_changed.connect(self.status_label.setText)
+        self.leg_motion.status_changed.connect(self.status_label.setText)
+        if ros_manager is not None:
+            ros_manager.torque_release_requested.connect(
+                lambda: self._stop("Controller motion stopped: torque released"))
+        self.speed.valueChanged.connect(lambda: self._stop("Servo speed changed"))
+        self.torque.valueChanged.connect(lambda: self._stop("Torque changed"))
         self.refresh_files()
         self._build_rows([])
         app = QApplication.instance()
@@ -145,6 +206,12 @@ class ControllerTab(QWidget):
         if folder:
             self.folders[kind].setText(folder)
             self.refresh_files()
+
+    def _select_target(self, router, target):
+        self._stop("Output destination changed; release controls before starting")
+        self._baseline = True
+        router.select(target)
+        self.playback.limits.refresh()
 
     def refresh_files(self):
         folders = {kind: field.text() for kind, field in self.folders.items()}
@@ -161,11 +228,14 @@ class ControllerTab(QWidget):
         self.playback.snapshot_directory = Path(self.folders["snapshot"].text()).expanduser()
         for key, (_label, action, target) in self.rows.items():
             self._fill_targets(key, action.currentData(), target)
+        self.policy_panel.set_paths(self.paths.get("policy", []))
 
     def showEvent(self, event):
         super().showEvent(event)
         self.playback.limits.refresh()
         self.refresh_files()
+        self.leg_timer.start()
+        self.policy_timer.start()
 
     def _select_device(self, _index=None):
         self._stop("Controller selection changed")
@@ -174,18 +244,21 @@ class ControllerTab(QWidget):
     def _selected_changed(self, device):
         self._stop()
         self.pressed = set()
+        self._axes = ()
         self._baseline = True
         self.profile = device["guid"] if device else None
         if device:
             if not isinstance(self.profiles.get(self.profile), dict):
                 self.profiles[self.profile] = {}
         self._build_rows(device["controls"] if device else [])
+        self.policy_panel.set_device(device, self._mapping("policy_control"),
+                                     self.paths.get("policy", []))
 
     def _build_rows(self, controls):
         body = QWidget()
         grid = QGridLayout(body)
         grid.setColumnStretch(2, 1)
-        for column, text in enumerate(("Input / live state", "Action", "Snapshot / sequence")):
+        for column, text in enumerate(("Input / live state", "Action", "Snapshot / sequence / policy")):
             grid.addWidget(QLabel(text), 0, column)
         self.rows = {}
         for row, (key, name) in enumerate(controls, 1):
@@ -229,7 +302,7 @@ class ControllerTab(QWidget):
         target.blockSignals(True)
         target.clear()
         target.addItem("Choose a file…", None)
-        source = "sequence" if kind == "sequence_once" else kind
+        source = "policy" if kind in POLICY_COMMANDS else ("sequence" if kind == "sequence_once" else kind)
         for path in self.paths.get(source, []):
             target.addItem(str(path.relative_to(Path(self.folders[source].text()).expanduser())), str(path.resolve()))
         saved = self._mapping(key)
@@ -239,7 +312,7 @@ class ControllerTab(QWidget):
             target.addItem(f"Missing: {Path(path).name}", path)
             index = target.count() - 1
         target.setCurrentIndex(max(0, index))
-        target.setEnabled(kind in ("snapshot", "sequence", "sequence_once"))
+        target.setEnabled(kind in ("snapshot", "sequence", "sequence_once") or kind in POLICY_COMMANDS)
         target.blockSignals(False)
 
     def _action_changed(self, key):
@@ -266,25 +339,34 @@ class ControllerTab(QWidget):
             label.setStyleSheet("color: #34d399; font-weight: bold;" if active else "")
         for key in previous - pressed:
             self.playback.release(key)
+            self.policy_runner.release(key)
         if self._baseline:
             self._baseline = False
             return
         edges = sorted(pressed - previous)
         # Torque off wins simultaneous presses; no later motion can re-enable it.
         off = next((key for key in edges if self._mapping(key).get("kind") == "torque_off"), None)
+        if off is None and any(self._mapping(key).get("kind") == "torque_off" for key in pressed):
+            return
         for key in ([off] if off is not None else edges):
             mapping = self._mapping(key)
             kind = mapping.get("kind")
             try:
                 if kind == "torque_on":
+                    self._stop()
                     self.playback.torque(True)
                 elif kind == "torque_off":
+                    self._stop("Leg motion stopped: torque off")
                     self.playback.torque(False)
-                elif kind in ("snapshot", "sequence", "sequence_once"):
+                elif kind in ("snapshot", "sequence", "sequence_once") or kind in POLICY_COMMANDS:
+                    self._stop()
                     path = mapping.get("path")
                     if not path:
                         raise ValueError("Choose a file for this input first")
-                    if kind == "snapshot":
+                    if kind in POLICY_COMMANDS:
+                        self.policy_runner.start(key, path, command_key=kind,
+                                                 torque=self.torque.value())
+                    elif kind == "snapshot":
                         self.playback.snapshot(path, self.speed.value(), self.torque.value())
                     else:
                         self.playback.start(
@@ -294,11 +376,131 @@ class ControllerTab(QWidget):
                 self._stop(f"Controller action failed: {error}")
 
     def _stop(self, message=None):
+        self._policy_armed = False
+        self.policy_runner.stop(message or "Policy stopped")
+        self._leg_armed = False
+        self.leg_motion.stop(message or "Leg motion stopped")
         self.playback.stop(message)
+
+    def _axes_changed(self, axes):
+        self._axes = tuple(axes)
+
+    def _save_policy_control(self):
+        self._stop("Policy controls updated; center controls to arm")
+        if self.profile is not None:
+            self.profiles[self.profile]["policy_control"] = self.policy_panel.config()
+            self.settings.setValue("mappings", json.dumps(self.profiles))
+            self.settings.sync()
+            if self.settings.status() != QSettings.Status.NoError:
+                self.status_label.setText("Policy controls changed, but could not be saved")
+
+    def _policy_tick(self):
+        if self._closed or self.profile is None:
+            return
+        config = self.policy_panel.config()
+        if not config["enabled"]:
+            return
+        try:
+            reader = getattr(self.monitor, "read_state", None)
+            axes, pressed = reader() if reader is not None else (self._axes, self.pressed)
+            # read_state can synchronously report a disconnect and clear the profile.
+            if self.profile is None:
+                return
+            if any(self._mapping(key).get("kind") == "torque_off" for key in pressed):
+                self._stop("Policy stopped: torque off")
+                return
+            command = velocity_command(axes, pressed, config)
+            if self.policy_runner.owner == "policy_control":
+                self.policy_runner.update_command("policy_control", command)
+                actual = self.policy_runner.command
+                self.policy_panel.live.setText(
+                    f"Command: X {actual[0]:.3f}, Y {actual[1]:.3f} m/s; turn {actual[2]:.3f} rad/s")
+                return
+            if not any(command):
+                self._policy_armed = True
+                return
+            if not self._policy_armed:
+                return
+            self._stop()
+            if not config["path"]:
+                raise ValueError("Choose a policy for continuous control")
+            self.policy_runner.start("policy_control", config["path"], command=command,
+                                     torque=self.torque.value())
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError) as error:
+            self._stop(f"Policy control stopped: {error}")
+
+    def _read_leg_input(self):
+        if self.profile is None:
+            return (), set()
+        reader = getattr(self.monitor, "read_state", None)
+        axes, pressed = reader() if reader is not None else (self._axes, self.pressed)
+        if self.profile is None or any(not np.isfinite(v) or abs(v) > 1.001 for v in axes):
+            return (), set()
+        direction = np.zeros(3)
+        for key in self.rows:
+            kind = self._mapping(key).get("kind")
+            if kind not in LEG_DIRECTIONS:
+                continue
+            if key.startswith("axis:"):
+                _, index, sign = key.split(":")
+                if int(index) >= len(axes):
+                    return (), set()
+                value = axes[int(index)] * (1 if sign == "+" else -1)
+                amount = max(0., (value-.15)/.85)
+            else:
+                amount = float(key in pressed)
+            direction += np.asarray(LEG_DIRECTIONS[kind])*amount
+        # Torque-off mappings take priority even if the stick stays deflected.
+        if any(self._mapping(key).get("kind") == "torque_off" for key in pressed):
+            self._leg_armed = False
+            return (), set()
+        direction /= max(1., np.linalg.norm(direction))
+        return tuple(direction), set()
+
+    def _leg_tick(self):
+        if self._closed or self.profile is None or self.leg_motion.active:
+            return
+        if not any(self._mapping(key).get("kind") in LEG_DIRECTIONS for key in self.rows):
+            return
+        direction, _ = self._read_leg_input()
+        if not direction:
+            self._leg_armed = False
+            return
+        if not any(direction):
+            # Do not arm while a torque-off control remains held.
+            self._leg_armed = not any(
+                self._mapping(key).get("kind") == "torque_off" for key in self.pressed
+            )
+            return
+        if not self._leg_armed:
+            return
+        self._stop()
+        try:
+            model = AllLegModel(self.playback.limits.bounds)
+            seed = {m.servo: 0. for m in model.mappings}
+            self.leg_motion.start(model, seed, hardware=True, require_button=False,
+                                  servo_speed=self.speed.value(), torque=self.torque.value())
+            # The regular mapping loop already observed the centered input.
+            self.leg_motion.neutral = True
+        except (OSError, RuntimeError, ValueError) as error:
+            self.status_label.setText(f"Could not start leg motion: {error}")
+
+    def hideEvent(self, event):
+        self._policy_armed = False
+        self.policy_timer.stop()
+        self.policy_runner.stop("Policy stopped: Controller tab hidden")
+        self.leg_timer.stop()
+        self._leg_armed = False
+        self.leg_motion.stop("Leg motion stopped: Controller tab hidden")
+        super().hideEvent(event)
 
     def shutdown(self):
         if not self._closed:
             self._closed = True
+            self.policy_timer.stop()
+            self.leg_timer.stop()
+            self.leg_motion.stop()
+            self.policy_runner.stop()
             self.monitor.close()
             self.playback.close()
 

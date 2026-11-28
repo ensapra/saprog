@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "name": "Vertical jog ready",
+  "positions": {
+    "servo_11": 0.0,
+    "servo_12": 0.41466392,
+    "servo_13": 0.53369433,
+    "servo_21": 0.0,
+    "servo_22": 0.39353166,
+    "servo_23": 0.55498969,
+    "servo_31": 0.0,
+    "servo_32": 0.41465764,
+    "servo_33": 0.5549887,
+    "servo_41": 0.0,
+    "servo_42": 0.39353166,
+    "servo_43": 0.5549887
+  }
+}

@@ -19,7 +19,12 @@ class TopicSubscriptions:
             emit("status", topic=topic, status=status)
 
     def topic_status(self, topic, publishers):
-        source = "simulation" if topic.startswith("/saprog/simulation/") else "IMU"
+        if topic.startswith("/saprog/simulation/"):
+            source = "simulation"
+        elif topic.startswith("/saprog/imu/"):
+            source = "IMU"
+        else:
+            source = "DYNAMIXEL"
         last_message = self.last_message_at.get(topic)
         if last_message is not None:
             return f"Stale {source} data" if time.monotonic() - last_message > 2.0 else "Connected"

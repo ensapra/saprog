@@ -6,7 +6,9 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 source "${script_dir}/usb_attach.bash"
 saprog_usb_is_wsl || exit 0
 [[ -n "${WSL_DISTRO_NAME:-}" ]] || fail "WSL_DISTRO_NAME is empty; launch from the target WSL distribution."
-saprog_usb_attach IMU "${SAPROG_IMU_USB_BUSID:-}" SAPROG_IMU_USB_BUSID SAPROG_IMU_USB_HARDWARE_ID "${SAPROG_IMU_USB_HARDWARE_ID:-1B4F:9D0F}" || exit 1
+absence_policy=required
+[[ "${1:-}" != --optional ]] || absence_policy=optional
+saprog_usb_attach IMU "${SAPROG_IMU_USB_BUSID:-}" SAPROG_IMU_USB_BUSID SAPROG_IMU_USB_HARDWARE_ID "${SAPROG_IMU_USB_HARDWARE_ID:-1B4F:9D0F}" "$absence_policy" || exit $?
 
 shopt -s nullglob
 for _ in {1..40}; do

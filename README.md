@@ -32,9 +32,12 @@ See the [desktop guide](desktop/README.md) for tabs, controller mappings and IMU
 setup, and the [DYNAMIXEL guide](ros2/saprog_dynamixel/README.md) for servo topics,
 commands and configuration.
 
-The **Simulation** tab imports the URDF into headless Gazebo Harmonic with
-gravity. Its viewer is optional to keep CPU/GPU load low. See the
-[simulation guide](ros2/saprog_simulation/README.md).
+The **Simulation** tab uses native MuJoCo for fast physics, embedded rendering,
+existing controller animations and PPO walking-policy training. Install
+`desktop/requirements-simulation.txt` for these optional capabilities. Controller
+can explicitly target simulation or the physical robot. See the
+[MuJoCo guide](docs/mujoco-simulation.md). The passive
+[Gazebo integration](ros2/saprog_simulation/README.md) remains available.
 
 ## Repository layout
 

@@ -1,0 +1,347 @@
+# MuJoCo simulation and walking policies
+
+The **Simulation** tab now defaults to native MuJoCo. It runs on Windows or Linux
+without ROS, WSL, or attached USB devices. MuJoCo is the preferred backend for
+interactive motor control and headless reinforcement learning. The existing
+passive Gazebo backend remains in the repository for direct ROS use. The desktop
+uses free-body MuJoCo physics throughout; there is no Physics tab or supported-body mode.
+
+## Install and start
+
+From the repository root, using your project Python environment:
+
+```sh
+python -m pip install -r desktop/requirements-simulation.txt
+python desktop
+```
+
+The normal desktop requirements still support the rest of the application without
+MuJoCo. Starting simulation reports missing optional dependencies. Training also
+needs Gymnasium, Stable Baselines3 and PyTorch, installed by the simulation requirements.
+
+1. Open **Simulation** and press **Start**, or click any saved animation to start
+   automatically. The bundled URDF and offline bounds profile are used with a
+   free robot, gravity and ground contact. Physics is always applied to motion.
+2. **Reset / drop** cancels motion, places the robot at **Drop height** (0.30 m by
+   default), clears velocity and disables all twelve motor torques. It resumes a
+   paused simulation so the robot drops freely. Start also begins torque-free.
+3. The embedded preview renders at up to 30 fps. Left-drag over the robot to orbit
+   horizontally and vertically; scroll up to zoom in and down to zoom out. These
+   controls also work while physics is paused. Orbit and camera distance fields
+   remain synchronized with mouse changes. Disable the preview for headless operation.
+4. **Animations** lists all snapshots and sequences, including nested recordings.
+   Click once to play; use the shared filter or **Refresh files** to find new files.
+   Switching animations cancels pending targets and moves from the actual pose
+   through the simulated motors, without resetting or teleporting the robot.
+   Snapshot speed and torque are adjustable. Sequences retain their saved
+   mirroring, per-servo speed/torque, smooth transitions, waits, arrival detection,
+   loop and end-torque settings. **Repeat sequences** can additionally enable looping.
+5. **Pause / resume** freezes physics and the animation clock. **Stop motion**
+   stops producing targets; motors hold their last targets. **Release simulated
+   torque** allows gravity to move the joints. **Reset / drop** restores the
+   initial joint configuration above the floor with torque disabled.
+   **Stop** closes the simulation and clears pending simulation commands.
+
+The display reports simulation time, body height/tilt, largest tracking error,
+saturated motor count and contact count. Contacts count all contact points, not
+the number of grounded feet. Hiding the tab suspends its rendering, while physics
+and existing animation playback can continue. Reset and stop cancel policies.
+
+## Use the same gamepad mappings
+
+In **Controller**, explicitly select **MuJoCo simulation** or **Physical robot**.
+The desktop starts Controller on simulation and does not remember a physical
+destination across application launches. Existing snapshot, sequence and leg-jog
+mappings are retained per controller type and use the selected destination.
+Switching destination stops active producers and cancels their unpublished commands.
+Already published physical servo targets can finish moving.
+
+Only Controller is routed by this selector. Static Animator, TimeLine, Single Leg
+Test and other existing hardware tabs retain their hardware behavior. The
+Simulation tab always targets its own simulation. Simulation commands never
+start the DYNAMIXEL node, refresh EEPROM, or publish hardware commands.
+
+The simulation and physical robot both accept **logical servo radians**.
+[saprog.yaml](../ros2/saprog_dynamixel/config/saprog.yaml) supplies the physical bus
+IDs, raw encoder directions and zero positions. The hardware node applies those
+encoder conversions once. Simulation validates that configuration and uses the
+same logical names, without applying the raw signs again.
+
+[Shared model calibration](../desktop/robot_calibration.py) applies the existing
+Controller corrections: left-side cranks use `q_URDF = 1.1 - q_servo`;
+all hips, all shoulders and right-side cranks use identity. Controller IK and MuJoCo now
+read this same definition. The independent Single Leg Test editor retains its
+own experimental calibration controls; those custom UI values are not imported.
+
+Right cranks use identity because their axes and mimic signs are already reversed
+in the URDF. Increasing crank servo radians folds all legs, so the saved rest pose
+is folded and stand is extended. The corrected calibration changes policy
+fingerprints; policies exported with the former crank signs need retraining.
+The former shoulder reflection is also removed: rest and newStand have equal
+crank angles and isolate the x2 direction. Positive x2 now swings the foot
+backward on every leg. Policies exported with the former shoulder mapping also
+need retraining.
+
+## Train and map a walking policy
+
+Open **Walking / RL**, choose an output JSON path, then
+select any combination of **Forward / backward**, **Side to side** and
+**Turn left / right**, then choose one or more speed bands. The absolute values
+in the **Forward / backward speed**, **Side-to-side speed** and **Turn speed**
+fields are the per-axis training maxima. Slow, medium and fast sample continuously
+within the lower, middle and upper thirds of the speed range. Selecting both
+translation families covers all horizontal directions, including diagonals;
+turning is sampled independently so translation and yaw can occur together.
+Translation stays within `(vx/forward_max)^2 + (vy/side_max)^2 <= 1`.
+Standstill, pure translation and pure turns remain part of the distribution.
+Commands are resampled every two simulated seconds as well as at reset, teaching
+transitions and neutral input. All groups
+and bands are selected by default; speed defaults are 0.1 m/s, 0.05 m/s and
+0.4 rad/s, respectively. Press **Train PPO**. **Continuous training** is enabled
+by default and runs until stopped, with no iteration or time limit. Disable it
+only when you want an explicit additional-step budget. The CPU rollout worker
+count and policy device are configurable in the UI. Automatic workers reserve
+one available logical CPU and use at most four workers (one on small machines).
+Numerical libraries and PyTorch use one CPU thread per process to avoid nested
+thread pools. Multiple workers use Windows-compatible `spawn` on every platform;
+startup errors, worker crashes and worker timeouts fail the run with diagnostics.
+They never silently reduce the worker count. Each worker runs headless CPU physics.
+
+Automatic device selection probes CUDA execution when PyTorch reports availability;
+an incompatible build or missing device produces a logged CPU fallback. Explicit
+CUDA selection fails clearly if unusable. This small PPO network may run faster
+on CPU, so compare the reported steps/second with **cpu** selected. No GPU speedup
+is assumed. Progress includes session steps, lifetime steps, elapsed seconds,
+throughput (including evaluation/save overhead), selected resources and best
+measured evaluation return. Continuous progress has no invented percentage.
+Bounded runs round up to a full rollout of 512 steps per worker.
+
+**Stop training + export**, the CLI stop file, Ctrl+C, SIGTERM, and Windows
+Ctrl+Break request a safe stop. The current simulation step or optimizer update
+finishes before the latest checkpoint and JSON policy are saved. A partial rollout
+may be discarded; its transitions still count as collected steps. Closing the UI
+requests the same stop and waits while processing UI events, rather than killing
+the training process after five seconds. An unresponsive worker is bounded by the
+worker timeout (120 seconds by default); its failure is reported and the latest
+available model is saved. Forced process termination or power loss can only
+recover the last completed periodic save.
+
+One training run exports one shared policy conditioned on the requested forward,
+side and turn speeds, not a separate file for each direction. The exported JSON
+records the continuous command-space limits and selected bands, alongside
+deterministic evaluation probes in `training_commands`. These include legacy
+directional anchors, neutral, diagonals and combined turns. The tab uses the selected bounds profile,
+bundled robot URDF, nominal pose and free body. The training bounds selector
+affects training only; interactive playback uses the bundled offline baseline.
+No hardware commands are produced. **Run policy in simulation** uses the three
+field values as signed components of a single command; set the other axes to zero
+when testing one direction by itself.
+
+The latest resumable PPO checkpoint is `<policy-file>.ppo.zip`; the latest
+portable export remains the chosen JSON path. Both are saved initially, at the
+first completed rollout/update after 10,000 collected transitions **or** 60 seconds,
+and when stopping. Each file is replaced atomically. The checkpoint is authoritative
+if an interruption happens between checkpoint and JSON replacement. These are
+boundary-based intervals, not hard wall-clock deadlines.
+
+To resume, select the same output and **Continue previous training**, or pass
+`--resume`. This restores actor, critic, optimizer, lifetime step count and
+evaluation state. Simulation episodes and random streams restart; this is not a
+bit-for-bit continuation. Worker count/device may change. JSON-only recovery is
+explicitly logged as an actor warm start with a fresh critic and optimizer. Older
+checkpoints without task metadata are logged as legacy and begin a new evaluation
+baseline. Modern checkpoints reject changed task/reward source, robot signature,
+bounds, nominal pose, command coverage or evaluation protocol; review the change
+and use a new output path instead of comparing incompatible experiments. Use a
+separate output path for independent runs; do not run two trainers against one path.
+
+Every 25,000 transitions (rounded to a rollout boundary), evaluation runs the
+**shared environment's complete deterministic evaluation probe set** with its unchanged reward,
+deterministic policy actions, and two fixed randomization seeds per command. The
+report contains mean episode return, episode length, termination rate and all
+per-command results. The maximum mean return across this fixed protocol selects
+the best policy; incomplete evaluations never qualify. This is a measurement of
+the existing task, not a new reward or hardware certification. In particular,
+standing still can earn positive reward even for motion requests, so inspect command
+coverage and locomotion behavior before interpreting a high return as walking.
+The reward is unchanged despite the expanded command coverage.
+
+Artifacts for an output named `walk.json` are:
+
+- `walk.json` and `walk.json.ppo.zip`: latest exported policy and recovery checkpoint.
+- `walk.best.json` and `walk.best.json.ppo.zip`: highest evaluated policy and its checkpoint.
+- `walk.json.best-evaluation.json`: best score, task/protocol, run ID and step count.
+- `walk.json.evaluations.jsonl`: append-only evaluation history, including per-command results.
+
+Best artifacts are written only after a complete evaluation. A new run has a new
+run ID; historical evaluation rows and any prior best artifacts at a reused path
+remain identifiable by run ID until replaced. Resume preserves the best score.
+Nothing deploys policies to the physical robot or changes controller assignments.
+
+Equivalent PowerShell command (continuous):
+
+```powershell
+$env:PYTHONPATH = 'desktop'
+python -m simulation.train --workers 0 --device auto --seed 0 --output policies/walk.json `
+  --forward-speed 0.1 --side-speed 0.05 --turn-speed 0.4
+```
+
+Add `--resume` to restore the latest checkpoint. Use `--steps 1000000` only for a
+bounded run; it is the additional budget on resume. `--workers 1` runs one local
+CPU environment, and larger allowed values use spawned processes. `--device cpu`
+forces CPU; `--device cuda` requires working CUDA. Save/evaluation intervals are
+configurable with `--checkpoint-steps`, `--checkpoint-seconds`, `--eval-steps`,
+`--eval-episodes` and `--eval-seed`. `--worker-timeout` controls the worker response
+timeout. `--stop-file PATH` stops when that file exists (including at startup).
+
+On Linux, prefix with `PYTHONPATH=desktop`. Use `--bounds PATH` for an explicit
+alternative bounds profile. `--forward-speed`, `--side-speed` and `--turn-speed`
+set the existing training maxima. The trainer also accepts `--motions
+forward_backward side_to_side turning` and `--speed-levels slow medium fast`;
+omit either option to use all of its choices. No pretrained or hardware-certified
+walking policy is bundled.
+
+The Gymnasium task has twelve continuous actions, a 50 ms control period and
+1 ms physics steps. The 39 observations contain logical positions, finite-difference
+joint velocities, previous actions and requested forward/side/yaw velocity. It
+requires no synthetic root velocity or optional IMU input on hardware. Reward
+uses simulator-only body velocity tracking, uprightness, action smoothness and
+motor work; falling ends an episode. Motor strength and floor friction vary
+between episodes. This is a baseline proprioceptive walking task, without terrain,
+latency, sensor-noise, supply, cable or flexible-plastic models.
+
+Each action offsets the nominal pose by at most 0.35 radians. The shared action
+adapter limits target changes to the equivalent of AX speed 150 and clips to the
+valid bounds. Exported JSON contains a small 39/64/64/12 tanh network, servo order,
+bounds, nominal pose, control period and robot/configuration fingerprint. Runtime
+inference uses NumPy; it does not deserialize Python code or require PyTorch.
+Changing the URDF, hardware YAML or shared calibration invalidates the policy.
+
+To evaluate and then use the same exported controller:
+
+1. Start simulation, apply **PolicyNominal.json** from the snapshot list, then
+   choose the policy JSON in **Walking / RL**, set the desired velocities and
+   press **Run policy in simulation**. Reset itself leaves torque off and drops
+   the robot. Check falling, tracking, saturation and friction sensitivity.
+   Stop a policy before running a snapshot or another motion.
+2. In **Controller**, refresh the **Policy folder** and assign the exported file to
+   **Policy forward (hold)**, **Policy backward/left/right**, or **Policy turn left/right**.
+   Each action uses that direction's highest selected training speed recorded in
+   the export. Legacy files without training command metadata use 0.1 m/s
+   forward/backward, 0.05 m/s sideways and 0.4 rad/s turning. Inputs act while
+   held, including mapped axis directions; these legacy bindings retain fixed
+   velocity per action. Actions for motion families omitted
+   during training are rejected.
+3. Select **Physical robot** for physical execution. Current EEPROM bounds must
+   be available. Apply the included [Policy nominal pose](../snapshots/PolicyNominal.json)
+   using a snapshot action, with the robot supported and suitable speed/torque.
+   The policy refuses to start more than 0.3 radians away from its nominal pose.
+4. Hold the mapped policy input. The runtime uses measured joint feedback and the
+   intersection of trained and live hardware bounds. The Controller torque field
+   applies; policy speed stays at its training contract of 150. Release the input
+   to stop sending targets. Stop motion, changed limits, another publisher, stale
+   feedback, failed commands, controller loss, hiding Controller and torque release
+   also stop policy output. Existing servo targets remain until another command
+   or torque release replaces them.
+
+### Continuous controller commands
+
+In **Controller**, choose a connected controller, then open **Continuous policy
+control**. Choose a policy and enable analog control. Assign any available axes to
+**Translation X (forward +)** and **Translation Y (left +)**; invert either axis
+as needed. Axis numbers come from the selected device; no joystick layout is
+assumed. Mappings, deadzone, policy path and speed limits are saved per device GUID.
+
+The translation deadzone is radial. Outside it, stick magnitude scales speed
+continuously to full deflection. The X/Y direction is preserved and the speed is
+capped by the configured forward/side ellipse, so diagonal inputs cannot exceed
+the movement envelope. Policy metadata can further reduce these limits.
+
+Assign a centered **Turn axis** for signed proportional yaw, or assign separate
+**Left turn / L2** and **Right turn / R2** axes. For triggers, explicitly select
+the reported range: rest -1/full +1, rest 0/full +1, or rest +1/full -1.
+Released triggers then contribute zero. **Fixed-rate left/right turn** accepts
+buttons; each commands the configured turn maximum. Turn sources add together,
+opposite inputs cancel, and the total is capped at the turn maximum. Translation
+and turning work simultaneously.
+
+Center/release all configured controls to arm, then deflect to start. Commands
+update every 50 ms without restarting the policy. Returning to neutral sends a
+zero velocity command while inference continues. **Stop motion** stops inference
+and cancels unpublished targets; controls must return to neutral before restart.
+Disconnect, invalid axes, torque release, hidden Controller, output changes and
+the existing feedback/limits/publisher checks still stop output. Existing
+directional and other action bindings remain available and can take control;
+avoid assigning conflicting actions to the same analog controls.
+
+The network shape and schema remain compatible with existing policy files.
+Legacy training command metadata supplies conservative component limits; files
+without it use the original default speeds. This permits continuous commands but
+does not make an older policy trained only on cardinal directions competent at
+diagonals or combined turns. Continue training with all motion families and speed
+bands, then evaluate tracking and balance in simulation before physical use.
+
+This provides a shared execution interface, not a guarantee of physical balance.
+The controller's assumptions need validation against the actual supported robot
+before unrestricted walking. In particular, proprioception-only policies cannot
+directly observe body tilt, and simulated collision geometry and motor response
+are approximations.
+
+## Model fidelity and performance
+
+The source URDF is mass-calibrated to the reported 1.473 kg total: 0.110 kg per
+leg and the remaining 1.033 kg on the base. Original link mass proportions within
+each leg are retained, with inertia tensors scaled proportionally. Centres of
+mass retain their CAD locations because no new balance measurements were supplied.
+The single-leg URDF matches the same front-right mass distribution. Restart the
+simulation to load this model; policies trained for the previous URDF must be retrained.
+The default physics step is 1 ms: the lighter leg inertia exposed oscillation
+in the explicit motor feedback at 2 ms during rest-pose settling.
+
+The importer does not edit the source URDF. It preserves every link parent/child
+relationship, origin, axis, mesh placement, mass, centre of mass, inertia tensor
+and all four mimic multipliers/offsets. MuJoCo equality constraints implement
+the passive knee relationships; only twelve motor joints are actuated. Limits
+come from the selected offline profile and are transformed into the calibrated
+joint coordinates. The default +/-150 degree profile is an assumption, not a
+mechanical-clearance or EEPROM measurement.
+
+Visuals use the provided CAD meshes. MuJoCo collides each mesh's convex hull with
+the floor and enables contact between different legs. Contacts within the same
+leg and between the chassis and legs are filtered because adjacent CAD parts
+overlap. Concave clearances are therefore not modeled. A friction coefficient of
+1.0 is an initial rubber-floor assumption. No leg joints are teleported during
+motion; direct state assignment is reserved for reset. AX-style position servos
+use a rate-limited reference, PD effort, a 1.8 N m stall cap, the 97 rpm no-load speed and an approximate
+linear motoring torque-speed envelope. These are baseline actuator parameters,
+not measured response curves or continuous torque ratings.
+
+These endpoints follow the [ROBOTIS AX-18A manual](https://emanual.robotis.com/docs/en/dxl/ax/ax-18a/)
+at 12 V. Torque strength is the AX Torque Limit register (0–1023), not N m:
+0 removes active effort, 512 caps stationary torque at approximately 0.901 N m,
+and 1023 caps it at 1.8 N m. The approximation intersects this command ceiling
+with the available torque-speed envelope; it does not multiply two reductions.
+Braking retains the selected torque ceiling. Supply loading, temperature,
+compliance settings and servo firmware dynamics are not simulated.
+The full and single-leg URDFs specify 1.8 N m and 10.1578162466 rad/s for driven
+joints. The four knee mimic joints remain passive and receive no motor effort.
+
+Headless physics is independent of rendering. The desktop advances fixed steps
+on its event loop with bounded catch-up; slow rendering can reduce achieved
+real-time speed. RL steps synchronously without wall-clock pacing or rendering.
+Use smaller timesteps for experiments showing contact or coupling instability.
+
+## Validation
+
+Run `python -m unittest discover -s desktop/tests`. The optional
+[MuJoCo tests](../desktop/tests/test_mujoco.py) exercise actual physics: all-leg
+frame agreement with calibrated IK, unchanged parent relationships, coupling
+under actuation, bounded torque/speed, gravity/contact, reset and consistency at
+1 ms versus 2 ms. Qt tests cover pause, reset, existing sequence replay, destination
+switching, cancellation and absence of hardware startup. RL checks cover Gymnasium
+compatibility, exported-network equivalence and stale-feedback stops.
+
+An initial local validation held the default free-body nominal pose for 10
+simulated seconds and completed a 1,024-step PPO train/export smoke run. Those
+checks establish the execution pipeline; they do not establish a learned walking
+gait or hardware transfer quality.

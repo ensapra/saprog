@@ -147,6 +147,37 @@ class ServoLimitsTest(unittest.TestCase):
         self.assertTrue(service.available)
         service.close()
 
+    def test_startup_progress_does_not_cancel_pending_eeprom_read(self):
+        manager = FakeManager()
+        service = get_servo_limits(manager)
+        service.refresh()
+        for topic, status in (
+            ("", "Checking build for saprog_dynamixel"),
+            ("", "Built saprog_dynamixel"),
+            ("/saprog/joint_states", "Launching saprog_dynamixel (dynamixel_control_node)"),
+            ("/saprog/joint_states", "Started dynamixel_control_node"),
+            ("/saprog/joint_states", "Waiting for DYNAMIXEL data"),
+            ("", "Built saprog_imu"),
+        ):
+            manager.status_changed.emit(topic, status)
+            self.assertEqual(service.pending, "read-1", status)
+        manager.cancel_commands.assert_not_called()
+        manager.command_result.emit("read-1", True, limits_message())
+        self.assertTrue(service.available)
+        manager.status_changed.emit("", "Checking build for saprog_simulation")
+        self.assertTrue(service.available)
+        service.close()
+
+    def test_bridge_failure_cancels_pending_read_and_ignores_late_result(self):
+        manager = FakeManager()
+        service = get_servo_limits(manager)
+        service.refresh()
+        manager.status_changed.emit("", "WSL ROS bridge exited with code 1")
+        manager.cancel_commands.assert_called_once_with(["read-1"])
+        manager.command_result.emit("read-1", True, limits_message())
+        self.assertFalse(service.available)
+        service.close()
+
     def test_manager_blocks_unknown_limits_clamps_and_cancels_old_queued_positions(self):
         from ros_manager import RosDataManager
 

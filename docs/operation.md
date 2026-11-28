@@ -34,6 +34,13 @@ installed servo config and attaches only when that character device is missing.
 The [IMU helper](../scripts/ensure_imu_usb.bash) selects the attached sensor's
 serial port. Both use [usb_attach.bash](../scripts/usb_attach.bash).
 
+The IMU is optional. When unplugged, its display reports "IMU not connected";
+the bridge skips building and launching its provider and checks again every five
+seconds in the background. Servo control, snapshots, timelines and animation
+playback continue without IMU data. No setting or placeholder sensor is needed.
+Reconnecting the IMU resumes normal automatic startup. A connected device with
+an attachment or permissions error still reports that error.
+
 | Selection | Override | Default hardware ID |
 | --- | --- | --- |
 | Servo adapter | SAPROG_USB_BUSID or SAPROG_USB_HARDWARE_ID | 0403:6014 |
@@ -49,6 +56,11 @@ from attaching to WSL. Start it from Administrator PowerShell with
 `Start-Service usbipd`. The desktop log includes the last lines of failed node
 output, including USB preflight errors. Failed launches retry after 5, 10, 20,
 40, then 60 seconds; the delay resets after a node has run for 30 seconds.
+
+EEPROM limit reads remain pending during normal subscription, build and launch
+progress, including startup of unrelated providers. A successful hardware read
+enables motion; a driver/bridge failure or stale feedback still invalidates the
+limits. Startup progress alone must not discard a pending read.
 
 ## Statistics
 

@@ -35,6 +35,15 @@ class ServoLimits(QObject):
     def provider_status(self, topic, status):
         if self.token is None or topic not in ("", "/saprog/joint_states"):
             return
+        # Global build/launch progress can belong to any provider. Neither it
+        # nor normal subscription/startup progress means the bus disconnected.
+        if topic == "":
+            if not status.startswith(("WSL ROS bridge exited", "WSL ROS manager unavailable",
+                                      "WSL ROS bridge failed")):
+                return
+        elif status.startswith(("Waiting for ", "Subscribed;", "Checking ",
+                                "Built ", "Launching ", "Started ", "Starting ")) or status.endswith("is already up to date"):
+            return
         if status == "Connected":
             if not self.available and self.pending is None:
                 self.refresh()

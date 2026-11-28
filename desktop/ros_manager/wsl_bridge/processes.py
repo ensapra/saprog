@@ -92,7 +92,27 @@ def ensure_executable(workspace, package, cancel_event):
         emit("status", topic="", status=f"{package} is already up to date")
 
 
-def launch_node(workspace, package, executable):
+class ImuNotConnected(Exception):
+    """Normal optional-device absence, rather than a provider failure."""
+
+
+def prepare_imu(workspace):
+    """Detect the optional IMU before taking the shared package build lock."""
+    device = os.environ.get("SAPROG_IMU_DEVICE")
+    helper = os.path.join(os.path.dirname(workspace), "scripts", "ensure_imu_usb.bash")
+    if device or not os.path.isfile(helper):
+        return device
+    result = subprocess.run(
+        ["bash", helper, "--optional"], capture_output=True, text=True, timeout=30,
+    )
+    if result.returncode == 2:
+        raise ImuNotConnected()
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip()[-1500:] or "IMU USB preflight failed")
+    return result.stdout.strip() or None
+
+
+def launch_node(workspace, package, executable, *, imu_device=None):
     quoted_package = shlex.quote(package)
     run_command = f"ros2 run {quoted_package} {shlex.quote(executable)}"
     usb_preflight = ""
@@ -105,11 +125,14 @@ def launch_node(workspace, package, executable):
         )
     elif package == "saprog_imu":
         helper = os.path.join(os.path.dirname(workspace), "scripts", "ensure_imu_usb.bash")
-        usb_preflight = (
-            f'if [ -z "${{SAPROG_IMU_DEVICE:-}}" ] && [ -f {shlex.quote(helper)} ]; then '
-            f"SAPROG_IMU_DEVICE=$(bash {shlex.quote(helper)}) || exit 1; "
-            'export SAPROG_IMU_DEVICE; fi; '
-        )
+        if imu_device:
+            usb_preflight = f"export SAPROG_IMU_DEVICE={shlex.quote(imu_device)}; "
+        else:
+            usb_preflight = (
+                f'if [ -z "${{SAPROG_IMU_DEVICE:-}}" ] && [ -f {shlex.quote(helper)} ]; then '
+                f"SAPROG_IMU_DEVICE=$(bash {shlex.quote(helper)}) || exit 1; "
+                'export SAPROG_IMU_DEVICE; fi; '
+            )
     command = (
         f"share_dir=$(ros2 pkg prefix --share {quoted_package} 2>/dev/null || true); "
         f"{usb_preflight}"
@@ -191,7 +214,11 @@ class NodeProcesses:
             except queue.Empty:
                 break
             self.build_jobs.pop(key, None)
-            if error is not None:
+            if isinstance(error, ImuNotConnected):
+                self.retry_at[key] = time.monotonic() + 5
+                self.failure_status[key] = "IMU not connected"
+                self.set_status(topic, self.failure_status[key])
+            elif error is not None:
                 self._record_failure(key, topic, f"Could not start {key[0]}: {error}")
             elif process is not None:
                 self.processes[key] = process
@@ -255,6 +282,7 @@ class NodeProcesses:
 
     def _build_and_launch(self, key, topic, request):
         try:
+            imu_device = prepare_imu(self.workspace) if request["package"] == "saprog_imu" else None
             with self.build_lock:
                 if request["package"] not in self.built_packages:
                     ensure_executable(
@@ -268,7 +296,8 @@ class NodeProcesses:
                     "status", topic=topic,
                     status=f"Launching {request['package']} ({request['executable']})",
                 )
-                process = launch_node(self.workspace, request["package"], request["executable"])
+                options = {"imu_device": imu_device} if imu_device else {}
+                process = launch_node(self.workspace, request["package"], request["executable"], **options)
             error = None
         except Exception as build_error:
             process = None

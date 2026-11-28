@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "name": "Policy nominal pose",
+  "positions": {
+    "servo_11": 0.0,
+    "servo_12": 0.55,
+    "servo_13": 0.55,
+    "servo_21": 0.0,
+    "servo_22": 0.55,
+    "servo_23": 0.55,
+    "servo_31": 0.0,
+    "servo_32": 0.55,
+    "servo_33": 0.55,
+    "servo_41": 0.0,
+    "servo_42": 0.55,
+    "servo_43": 0.55
+  }
+}

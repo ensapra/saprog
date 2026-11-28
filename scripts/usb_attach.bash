@@ -30,7 +30,8 @@ saprog_usb_bind_device() {
   fi
 }
 
-# Arguments: profile label, bus override, bus variable name, hardware variable name, target ID.
+# Arguments: profile label, bus override, bus variable name, hardware variable name,
+# target ID, optional absence policy (required by default; optional returns 2).
 # Sets SAPROG_USB_BUS_ID / SAPROG_USB_HARDWARE_ID / SAPROG_USB_STATE.
 saprog_usb_attach() {
   local label="$1" bus_var="$2" bus_name="$3" hardware_var="$4" target="$5"
@@ -64,6 +65,7 @@ saprog_usb_attach() {
   count="$(awk 'NF { n++ } END { print n + 0 }' <<<"$matches")"
   if [[ "$count" -ne 1 ]]; then
     if [[ "$count" -eq 0 ]]; then
+      [[ "${6:-required}" != optional ]] || return 2
       saprog_usb_fail "$label" "No connected USB device matches ${target}. Check the adapter and USB override."
     else
       saprog_usb_fail "$label" "More than one connected USB device matches ${target}. Set ${bus_name} to the intended device's BUSID."
