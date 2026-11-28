@@ -36,6 +36,9 @@ TAB_ORDER = 40
 class ControllerTab(QWidget):
     """Map controller inputs to torque, snapshots and one-shot or held sequences."""
 
+    TARGET_ACTIONS = frozenset(
+        ("snapshot", "sequence", "sequence_once", *POLICY_COMMANDS)
+    )
     ACTIONS = (
         ("Unmapped", ""), ("Torque on", "torque_on"), ("Torque off", "torque_off"),
         ("Snapshot", "snapshot"), ("Sequence (hold to repeat)", "sequence"),
@@ -66,6 +69,7 @@ class ControllerTab(QWidget):
             self.profiles = {}
         self.profile = None
         self.rows = {}
+        self._target_cache = {}
         self.pressed = set()
         self._baseline = True
         self._closed = False
@@ -247,6 +251,7 @@ class ControllerTab(QWidget):
         self._axes = ()
         self._baseline = True
         self.profile = device["guid"] if device else None
+        self._target_cache.clear()
         if device:
             if not isinstance(self.profiles.get(self.profile), dict):
                 self.profiles[self.profile] = {}
@@ -257,9 +262,12 @@ class ControllerTab(QWidget):
     def _build_rows(self, controls):
         body = QWidget()
         grid = QGridLayout(body)
+        self.row_grid = grid
         grid.setColumnStretch(2, 1)
-        for column, text in enumerate(("Input / live state", "Action", "Snapshot / sequence / policy")):
+        for column, text in enumerate(("Input / live state", "Action")):
             grid.addWidget(QLabel(text), 0, column)
+        self.target_header = QLabel("Snapshot / sequence / policy")
+        grid.addWidget(self.target_header, 0, 2)
         self.rows = {}
         for row, (key, name) in enumerate(controls, 1):
             label = QLabel(name)
@@ -287,6 +295,7 @@ class ControllerTab(QWidget):
             )
         if not controls:
             grid.addWidget(QLabel("Select a connected controller to see its available inputs."), 1, 0, 1, 3)
+        self._update_target_visibility()
         grid.setRowStretch(len(controls) + 2, 1)
         old = self.scroll.takeWidget()
         self.scroll.setWidget(body)
@@ -299,6 +308,10 @@ class ControllerTab(QWidget):
         return mapping if isinstance(mapping, dict) else {}
 
     def _fill_targets(self, key, kind, target):
+        if kind not in self.TARGET_ACTIONS:
+            target.setEnabled(False)
+            target.setVisible(False)
+            return
         target.blockSignals(True)
         target.clear()
         target.addItem("Choose a file…", None)
@@ -306,26 +319,44 @@ class ControllerTab(QWidget):
         for path in self.paths.get(source, []):
             target.addItem(str(path.relative_to(Path(self.folders[source].text()).expanduser())), str(path.resolve()))
         saved = self._mapping(key)
-        path = saved.get("path") if saved.get("kind") == kind else None
+        path = (saved.get("path") if saved.get("kind") == kind
+                else self._target_cache.get((key, kind)))
         index = target.findData(path)
         if path and index < 0:
             target.addItem(f"Missing: {Path(path).name}", path)
             index = target.count() - 1
         target.setCurrentIndex(max(0, index))
-        target.setEnabled(kind in ("snapshot", "sequence", "sequence_once") or kind in POLICY_COMMANDS)
+        target.setEnabled(True)
+        target.setVisible(True)
         target.blockSignals(False)
 
     def _action_changed(self, key):
         _label, action, target = self.rows[key]
+        previous = self._mapping(key)
+        if previous.get("kind") in self.TARGET_ACTIONS and target.currentData() is not None:
+            self._target_cache[(key, previous["kind"])] = target.currentData()
         self._fill_targets(key, action.currentData(), target)
+        self._update_target_visibility()
         self._save_mapping(key)
+
+    def _update_target_visibility(self):
+        uses_target = any(
+            action.currentData() in self.TARGET_ACTIONS
+            for _label, action, _target in self.rows.values()
+        )
+        self.target_header.setVisible(uses_target)
+        self.row_grid.setColumnStretch(2, 1 if uses_target else 0)
 
     def _save_mapping(self, key):
         if self.profile is None:
             return
         self._stop("Mapping updated")
         _label, action, target = self.rows[key]
-        self.profiles[self.profile][key] = {"kind": action.currentData(), "path": target.currentData()}
+        kind = action.currentData()
+        path = target.currentData() if kind in self.TARGET_ACTIONS else None
+        if path is not None:
+            self._target_cache[(key, kind)] = path
+        self.profiles[self.profile][key] = {"kind": kind, "path": path}
         self.settings.setValue("mappings", json.dumps(self.profiles))
         self.settings.sync()
         if self.settings.status() != QSettings.Status.NoError:

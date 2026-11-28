@@ -189,6 +189,50 @@ class ControllerPolicyTests(unittest.TestCase):
         self.tab._policy_tick()
         self.assertEqual(self.tab.policy_runner.owner, "policy_control")
 
+    def test_policy_settings_hide_and_restore_without_losing_values(self):
+        panel = self.tab.policy_panel
+        conditional = panel._conditional_widgets
+        self.assertFalse(panel.enabled.isHidden())
+        self.assertTrue(all(not widget.isHidden() for widget in conditional))
+
+        visible_height = panel.layout().sizeHint().height()
+        panel.deadzone.setValue(.3)
+        panel.enabled.setChecked(False)
+        self.assertTrue(all(widget.isHidden() for widget in conditional))
+        self.assertLess(panel.layout().sizeHint().height(), visible_height)
+        self.assertEqual(panel.deadzone.value(), .3)
+        panel.enabled.setChecked(True)
+        self.assertTrue(all(not widget.isHidden() for widget in conditional))
+        self.assertEqual(panel.layout().sizeHint().height(), visible_height)
+
+        config = panel.config()
+        panel.set_device(None, config, [])
+        self.assertFalse(panel.enabled.isHidden())
+        self.assertTrue(panel.enabled.isChecked())
+        self.assertFalse(panel.isEnabled())
+        self.assertTrue(all(not widget.isHidden() for widget in conditional))
+
+    def test_action_target_selector_and_heading_follow_target_requirement(self):
+        _label, action, target = self.tab.rows["button:0"]
+        self.assertTrue(target.isHidden())
+        self.assertTrue(self.tab.target_header.isHidden())
+
+        for kind in ("snapshot", "sequence", "sequence_once", "policy_forward"):
+            action.setCurrentIndex(action.findData(kind))
+            self.assertFalse(target.isHidden(), kind)
+            self.assertFalse(self.tab.target_header.isHidden(), kind)
+            path = f"saved-{kind}.json"
+            target.addItem("Saved target", path)
+            target.setCurrentIndex(target.findData(path))
+            action.setCurrentIndex(action.findData("torque_on"))
+            self.assertTrue(target.isHidden(), kind)
+            self.assertTrue(self.tab.target_header.isHidden(), kind)
+            self.assertEqual(target.currentData(), path)
+            action.setCurrentIndex(action.findData(kind))
+            self.assertFalse(target.isHidden(), kind)
+            self.assertEqual(target.currentData(), path)
+            action.setCurrentIndex(action.findData("torque_on"))
+
     def test_live_changes_and_neutral_do_not_restart_runner(self):
         self.start()
         runner = self.tab.policy_runner

@@ -436,6 +436,8 @@ class JoystickPanelTests(unittest.TestCase):
         self.assertFalse(panel.setup.isHidden())
         panel.deadzone.setValue(20)
         self.assertFalse(panel.engine.active)
+        panel.setup_toggle.setChecked(False)
+        self.assertTrue(panel.setup.isHidden())
 
     def test_axis_settings_restore_per_device_and_changing_them_stops_preview(self):
         panel = self.tab.joystick

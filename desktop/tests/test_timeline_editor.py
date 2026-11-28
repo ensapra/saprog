@@ -12,10 +12,11 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from PySide6.QtTest import QTest
 from limit_fixtures import prime_limits
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
+    QFormLayout,
     QLabel,
     QMainWindow,
     QMessageBox,
@@ -252,7 +253,10 @@ class TimelineUiTest(TimelineFixture):
 
     def test_motion_mode_and_whole_step_buttons(self):
         self.widget.load_source(1)
+        self.assertEqual(set(self.widget.motion_controls), {"All servos"})
         self.widget.mode_picker.setCurrentText("Custom Control")
+        self.assertNotIn("All servos", self.widget.motion_controls)
+        self.assertIn("servo_12", self.widget.motion_controls)
         self.widget.motion_controls["servo_12"]["torque"].setValue(410)
         self.click("Duplicate")
         self.assertEqual(len(self.widget.document.steps), 2)
@@ -261,6 +265,35 @@ class TimelineUiTest(TimelineFixture):
         self.click("Remove")
         self.assertEqual(len(self.widget.document.steps), 1)
         self.assertEqual(self.widget.document.steps[0]["overrides"]["servo_12"]["torque"], 410)
+        self.widget.mode_picker.setCurrentText("Global Control")
+        self.assertEqual(set(self.widget.motion_controls), {"All servos"})
+
+    def test_duration_editor_row_only_appears_for_seconds_mode(self):
+        self.widget.load_source(1)
+        duration_form = next(
+            form for form in self.widget.editor_scroll.widget().findChildren(QFormLayout)
+            if form.indexOf(self.widget.duration_seconds) >= 0
+        )
+        self.assertIsNone(duration_form.labelForField(self.widget.duration_seconds))
+        self.assertFalse(duration_form.isRowVisible(self.widget.duration_seconds))
+        self.widget.duration_picker.setCurrentIndex(1)
+        self.assertTrue(duration_form.isRowVisible(self.widget.duration_seconds))
+        self.assertFalse(self.widget.duration_seconds.isHidden())
+        self.widget.duration_picker.setCurrentIndex(0)
+        self.assertFalse(duration_form.isRowVisible(self.widget.duration_seconds))
+        self.assertTrue(self.widget.duration_seconds.isHidden())
+
+    def test_timeline_options_remain_visible_when_off(self):
+        self.assertFalse(self.widget.loop_toggle.isChecked())
+        self.assertFalse(self.widget.smooth_playback.isChecked())
+        self.assertFalse(self.widget.loop_toggle.isHidden())
+        self.assertFalse(self.widget.smooth_playback.isHidden())
+        self.assertFalse(self.widget.end_action.isHidden())
+        after_timeline = next(
+            label for label in self.widget.findChildren(QLabel)
+            if label.text() == "After timeline"
+        )
+        self.assertFalse(after_timeline.isHidden())
 
     def test_unsaved_cancel_and_save_before_new(self):
         self.widget.add_wait()

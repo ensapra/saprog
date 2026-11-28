@@ -146,25 +146,26 @@ class MuJoCoTab(QWidget):
         self.preview.setMinimumSize(320, 240)
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         preview.addWidget(self.preview, 1)
-        camera_form = QFormLayout()
+        self.camera_form = QFormLayout()
         self.azimuth = QDoubleSpinBox()
         self.azimuth.setRange(0, 360)
         self.azimuth.setValue(135)
-        camera_form.addRow("Orbit (degrees)", self.azimuth)
+        self.camera_form.addRow("Orbit (degrees)", self.azimuth)
         self.zoom = QDoubleSpinBox()
         self.zoom.setRange(.2, 2)
         self.zoom.setValue(.6)
         self.zoom.setDecimals(3)
         self.zoom.setSingleStep(.05)
-        camera_form.addRow("Camera distance (m)", self.zoom)
+        self.camera_form.addRow("Camera distance (m)", self.zoom)
         self.preview.orbit_requested.connect(self.orbit_view)
         self.preview.zoom_requested.connect(
             lambda factor: self.zoom.setValue(self.zoom.value() * factor))
         self.azimuth.valueChanged.connect(self.request_render)
         self.zoom.valueChanged.connect(self.request_render)
-        self.render_enabled.toggled.connect(self.request_render)
-        preview.addLayout(camera_form)
+        self.render_enabled.toggled.connect(self._render_toggled)
+        preview.addLayout(self.camera_form)
         content.addLayout(preview, 1)
+        self._render_toggled(self.render_enabled.isChecked())
         outer.addLayout(content, 1)
         motion = QWidget()
         motion_layout = QVBoxLayout(motion)
@@ -190,7 +191,7 @@ class MuJoCoTab(QWidget):
         self.active_animation = QLabel("Click a snapshot or sequence to play it under physics.")
         self.active_animation.setWordWrap(True)
         motion_layout.addWidget(self.active_animation)
-        settings = QFormLayout()
+        settings = self.animation_settings = QFormLayout()
         self.snapshot_speed = QSpinBox()
         self.snapshot_speed.setRange(1, 1023)
         self.snapshot_speed.setValue(512)
@@ -205,6 +206,11 @@ class MuJoCoTab(QWidget):
             widget.setAccessibleName(title)
             settings.addRow(title, widget)
         motion_layout.addLayout(settings)
+        for kind, widget in self.animation_lists.items():
+            widget.currentItemChanged.connect(
+                lambda item, _previous, selected_kind=kind:
+                self._animation_selection_changed(selected_kind, item)
+            )
         motion_row = QHBoxLayout()
         self.button(motion_row, "Refresh files", self.refresh_animations)
         self.button(motion_row, "Stop motion", self.stop_motion)
@@ -213,6 +219,7 @@ class MuJoCoTab(QWidget):
         self.repeat = QCheckBox("Repeat sequences")
         self.repeat.setToolTip("Also loop sequences whose saved loop setting is off.")
         motion_layout.addWidget(self.repeat)
+        self._update_animation_settings()
         motion_hint = QLabel("Gravity and contacts are always active. Switching animations moves "
                              "from the current pose using motor speed and torque. Sequences use "
                              "their saved transitions, waits, loop and end-torque settings.")
@@ -222,7 +229,7 @@ class MuJoCoTab(QWidget):
         self.refresh_animations()
 
         learning = QWidget()
-        learning_form = QFormLayout(learning)
+        learning_form = self.learning_form = QFormLayout(learning)
         self.bounds = self.path_field(learning_form, "Training bounds profile", BOUNDS, "JSON (*.json)")
         self.policy_path = self.path_field(learning_form, "Policy export / playback", ROOT / "policies/walk.json", "JSON (*.json)")
         motion_options = QGroupBox("Motion families")
@@ -249,6 +256,7 @@ class MuJoCoTab(QWidget):
             self.training_speed_levels[speed] = checkbox
             speed_layout.addWidget(checkbox)
         learning_form.addRow(speed_options)
+        self.training_speed_group = speed_options
         self.continuous_training = QCheckBox("Continuous training (until stopped)")
         self.continuous_training.setChecked(True)
         learning_form.addRow(self.continuous_training)
@@ -264,9 +272,6 @@ class MuJoCoTab(QWidget):
         self.training_steps = QSpinBox()
         self.training_steps.setRange(512, 100_000_000)
         self.training_steps.setValue(1_000_000)
-        self.training_steps.setEnabled(False)
-        self.continuous_training.toggled.connect(
-            lambda continuous: self.training_steps.setEnabled(not continuous))
         self.training_steps.setToolTip(
             "When continuing a run, this is the number of additional steps to train.")
         learning_form.addRow("PPO steps this run", self.training_steps)
@@ -274,6 +279,7 @@ class MuJoCoTab(QWidget):
         self.training_details.setWordWrap(True)
         learning_form.addRow(self.training_details)
         self.command = []
+        self.command_by_motion = {}
         for label, low, high, value in (("Forward / backward speed (m/s)", -.1, .2, .1),
                                         ("Side-to-side speed (m/s)", -.05, .05, .05),
                                         ("Turn speed (rad/s)", -.4, .4, .4)):
@@ -286,6 +292,11 @@ class MuJoCoTab(QWidget):
                 "directions throughout the selected speed bands. Policy simulation uses the signed value.")
             self.command.append(field)
             learning_form.addRow(label, field)
+        self.command_by_motion = dict(zip(MOTION_GROUPS, self.command))
+        for checkbox in self.training_motions.values():
+            checkbox.toggled.connect(self._update_training_visibility)
+        self.continuous_training.toggled.connect(self._update_training_visibility)
+        self._update_training_visibility()
         speed_hint = QLabel(
             "One exported policy is trained across the selected motions. Training treats each "
             "speed field's absolute value as that axis's maximum, and samples both directions "
@@ -404,6 +415,45 @@ class MuJoCoTab(QWidget):
                 item.setToolTip(str(path.resolve()))
                 widget.addItem(item)
         self.filter_animations(self.animation_filter.text())
+
+    def _animation_selection_changed(self, kind, item):
+        if item is not None:
+            other_kind = "sequences" if kind == "snapshots" else "snapshots"
+            other = self.animation_lists[other_kind]
+            other.blockSignals(True)
+            other.setCurrentItem(None)
+            other.blockSignals(False)
+        self._update_animation_settings()
+
+    def _update_animation_settings(self):
+        selected_kind = next(
+            (kind for kind, widget in self.animation_lists.items()
+             if widget.currentItem() is not None),
+            None,
+        )
+        snapshot_selected = selected_kind == "snapshots"
+        self.animation_settings.setRowVisible(self.snapshot_speed, snapshot_selected)
+        self.animation_settings.setRowVisible(self.snapshot_torque, snapshot_selected)
+        self.repeat.setVisible(selected_kind == "sequences")
+
+    def _render_toggled(self, enabled):
+        self.preview.setVisible(enabled)
+        self.camera_form.setRowVisible(self.azimuth, enabled)
+        self.camera_form.setRowVisible(self.zoom, enabled)
+        self.request_render()
+
+    def _update_training_visibility(self, *_args):
+        continuous = self.continuous_training.isChecked()
+        self.learning_form.setRowVisible(self.training_steps, not continuous)
+        self.training_steps.setEnabled(not continuous)
+        for motion, checkbox in self.training_motions.items():
+            self.learning_form.setRowVisible(
+                self.command_by_motion[motion], checkbox.isChecked(),
+            )
+        self.learning_form.setRowVisible(
+            self.training_speed_group,
+            any(checkbox.isChecked() for checkbox in self.training_motions.values()),
+        )
 
     def filter_animations(self, text):
         for widget in self.animation_lists.values():

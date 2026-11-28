@@ -21,9 +21,12 @@ class PolicyControlPanel(QGroupBox):
         grid = QGridLayout(self)
         self.enabled = QCheckBox("Enable analog policy control (center controls to arm)")
         grid.addWidget(self.enabled, 0, 0, 1, 4)
+        self._conditional_widgets = []
         self.path = QComboBox()
-        grid.addWidget(QLabel("Policy"), 1, 0)
+        policy_label = QLabel("Policy")
+        grid.addWidget(policy_label, 1, 0)
         grid.addWidget(self.path, 1, 1, 1, 3)
+        self._conditional_widgets.extend((policy_label, self.path))
         self.axes = {}
         for row, (key, label) in enumerate((
             ("x", "Translation X (forward +)"), ("y", "Translation Y (left +)"),
@@ -39,9 +42,11 @@ class PolicyControlPanel(QGroupBox):
                 mode.addItem("Trigger: rest +1, full -1", "trigger_reversed")
             axis.setAccessibleName(label)
             mode.setAccessibleName(label + " range")
-            grid.addWidget(QLabel(label), row, 0)
+            axis_label = QLabel(label)
+            grid.addWidget(axis_label, row, 0)
             grid.addWidget(axis, row, 1)
             grid.addWidget(mode, row, 2, 1, 2)
+            self._conditional_widgets.extend((axis_label, axis, mode))
             self.axes[key] = (axis, mode)
         self.buttons = {}
         for row, (key, label) in enumerate((
@@ -49,16 +54,20 @@ class PolicyControlPanel(QGroupBox):
         ), 7):
             combo = QComboBox()
             combo.setAccessibleName(label)
-            grid.addWidget(QLabel(label), row, 0)
+            button_label = QLabel(label)
+            grid.addWidget(button_label, row, 0)
             grid.addWidget(combo, row, 1, 1, 3)
+            self._conditional_widgets.extend((button_label, combo))
             self.buttons[key] = combo
         self.deadzone = QDoubleSpinBox()
         self.deadzone.setRange(0., .95)
         self.deadzone.setSingleStep(.05)
         self.deadzone.setValue(.15)
         self.deadzone.setAccessibleName("Policy deadzone")
-        grid.addWidget(QLabel("Deadzone"), 9, 0)
+        deadzone_label = QLabel("Deadzone")
+        grid.addWidget(deadzone_label, 9, 0)
         grid.addWidget(self.deadzone, 9, 1)
+        self._conditional_widgets.extend((deadzone_label, self.deadzone))
         self.limits = []
         for row, (name, maximum, default) in enumerate(zip(
             ("Forward maximum (m/s)", "Side maximum (m/s)", "Turn maximum (rad/s)"),
@@ -70,22 +79,32 @@ class PolicyControlPanel(QGroupBox):
             value.setSingleStep(.01)
             value.setValue(default)
             value.setAccessibleName(name)
-            grid.addWidget(QLabel(name), row, 0)
+            limit_label = QLabel(name)
+            grid.addWidget(limit_label, row, 0)
             grid.addWidget(value, row, 1)
+            self._conditional_widgets.extend((limit_label, value))
             self.limits.append(value)
         self.live = QLabel("Neutral commands zero velocity; Stop motion disables output until centered.")
         self.live.setWordWrap(True)
         grid.addWidget(self.live, 13, 0, 1, 4)
+        self._conditional_widgets.append(self.live)
         for combo in [self.path, *self.buttons.values(),
                       *(widget for pair in self.axes.values() for widget in pair)]:
             combo.currentIndexChanged.connect(self._changed)
         for spin in [self.deadzone, *self.limits]:
             spin.valueChanged.connect(self._changed)
+        self.enabled.toggled.connect(self._update_visibility)
         self.enabled.toggled.connect(self._changed)
+        self._update_visibility()
 
     def _changed(self, *_):
         if not self.loading:
             self.changed.emit()
+
+    def _update_visibility(self, *_):
+        visible = self.enabled.isChecked()
+        for widget in self._conditional_widgets:
+            widget.setVisible(visible)
 
     def config(self):
         return {"enabled": self.enabled.isChecked(), "path": self.path.currentData(),
@@ -129,6 +148,7 @@ class PolicyControlPanel(QGroupBox):
             self.set_paths(paths, config.get("path"))
         finally:
             self.loading = False
+            self._update_visibility()
 
     def set_paths(self, paths, selected=...):
         selected = self.path.currentData() if selected is ... else selected
