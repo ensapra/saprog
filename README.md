@@ -21,6 +21,9 @@ python -m pip install -r desktop/requirements.txt
 python desktop
 ```
 
+Controller support uses pygame-ce, which provides the `pygame` import and
+prebuilt wheels for Python 3.14.
+
 The desktop starts without ROS. Its hardware worker currently requires Windows
 with WSL and builds/starts the required packages from [ros2/](ros2/). The default
 distribution is Ubuntu-24.04; override it with SAPROG_WSL_DISTRO. ROS 2 Jazzy and
