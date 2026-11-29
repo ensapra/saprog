@@ -124,7 +124,8 @@ class LivePolicyEvaluation:
         if not isinstance(commands, list):
             raise ValueError("Policy has no saved evaluation commands")
         env = WalkingEnv(profile=profile, randomize=True,
-                         policy_version=policy.document["schema_version"])
+                         policy_version=policy.document["schema_version"],
+                         gait_prior=policy.gait_prior)
         return cls(policy, env, commands)
 
     @property

@@ -17,6 +17,7 @@ from .policy import (
     action_targets,
     advance_gait_phase,
     gait_frequency,
+    gait_prior,
     observation,
 )
 from .training import (
@@ -33,7 +34,16 @@ MOVEMENT_EPS = 1e-3
 TERMINAL_PROGRESS_WEIGHT = 2.
 SEGMENT_PROGRESS_WEIGHT = 1.5
 COMMAND_SEGMENT_SECONDS = 2.
-NEGATIVE_PROGRESS_WEIGHT = 8.
+# Mild asymmetry: an in-place forward/back oscillation nets negative, but a
+# clumsy exploratory step backward is not so costly that standing still wins.
+NEGATIVE_PROGRESS_WEIGHT = 1.5
+# Delivered progress is the dominant moving-command term, as in simple
+# forward-displacement locomotion rewards. Overspeed earns a little extra.
+PROGRESS_WEIGHT = 3.
+PROGRESS_CEILING = 1.5
+TRACKING_WEIGHT = 1.
+ALIVE_REWARD = .3
+STABILITY_WEIGHT = .5
 WINDOW_SECONDS = 1.
 NEAR_FALL_WEIGHT = 2.
 HEIGHT_WEIGHT = .5
@@ -53,7 +63,12 @@ INITIAL_POSE_NOISE = .015
 UPRIGHT_WEIGHT = .6
 TILT_PENALTY_WEIGHT = .5
 ROLL_PITCH_RATE_WEIGHT = .05
-FALL_PENALTY = 5.
+# The floor sits below the worst reversal step (PROGRESS_WEIGHT*NEGATIVE_PROGRESS_WEIGHT),
+# so clipping cannot erase the backward half of an in-place oscillation. Falling
+# costs the same, so a policy cannot escape a reversal by falling over.
+FALL_PENALTY = 6.
+REWARD_FLOOR = -FALL_PENALTY
+REWARD_CEILING = 9.
 STAND_POSE_WEIGHT = 1.
 
 
@@ -307,8 +322,11 @@ class WalkingEnv(gym.Env):
                  motions=MOTION_GROUPS, speed_levels=SPEED_LEVELS,
                  forward_speed=DEFAULT_TRAINING_SPEEDS[0],
                  side_speed=DEFAULT_TRAINING_SPEEDS[1],
-                 turn_speed=DEFAULT_TRAINING_SPEEDS[2], curriculum=False, policy_version=3):
+                 turn_speed=DEFAULT_TRAINING_SPEEDS[2], curriculum=False, policy_version=3,
+                 gait_prior=True):
         self.sim = Simulation(profile=profile)
+        # Only phased policies have the clock that drives the trot prior.
+        self.gait_prior = bool(gait_prior) and policy_version >= 2
         self.sim.reset_grounded()
         self.randomize = randomize
         self.max_steps = round(episode_seconds/PERIOD)
@@ -458,7 +476,9 @@ class WalkingEnv(gym.Env):
         return obs
 
     def step(self, action):
-        targets = action_targets(action, self.previous_target, self.sim.bounds, self.sim.initial)
+        prior = gait_prior(self.gait_phase, self.command) if self.gait_prior else None
+        targets = action_targets(action, self.previous_target, self.sim.bounds, self.sim.initial,
+                                 prior=prior)
         self.sim.command(SERVOS, targets, POLICY_SPEED, 1023)
         before = self.sim.data.body("base").xpos.copy()
         self.sim.step(self.substeps)
@@ -517,27 +537,20 @@ class WalkingEnv(gym.Env):
             self.command, self.sim.positions, self.sim.initial)
         action_change = np.asarray(action)-self.previous_action
         action_jerk = action_change-(self.previous_action-self.previous_previous_action)
-        progress_term = weighted_progress(delivered_ratio)
-        window_term = weighted_progress(window_ratio)
-        # Keep survival valuable, but let a moving command produce negative
-        # reward when the robot ignores or reverses it. A positive reward floor
-        # lets a stationary policy collect reward forever without locomoting.
-        health = float(np.exp(-min(20., stability_penalty + metrics["tilt"]**2)))
-        # The strongest possible tracking/gait bonus is smaller than the debit
-        # for a matching reversal. Leave enough survival margin that clipping
-        # cannot erase the reverse half of a slow back-and-forth cycle.
-        task = (.8*progress_term + 1.2*window_term
-                + success*(.7*tracking + GAIT_WEIGHT*gait_score)) if moving else (
-                    1.5*tracking + .5*gait_score)
-        costs = (.05*float(np.mean(np.square(np.clip(action, -1, 1))))
-                 + .08*min(4., float(np.mean(np.square(action_change))))
-                 + .04*min(16., float(np.mean(np.square(action_jerk))))
-                 + min(.2, slip_penalty) + .1*min(2., speed_error)
-                 # A policy that survives by standing still under a movement
-                 # command must score worse than one that delivers the command.
-                 + .5*deficit + min(.2, stand_penalty))
-        reward = float(np.clip(.2 + health*(.5 + task + .2*posture) - costs,
-                               -FALL_PENALTY, 9.))
+        # Moving commands: delivered progress dominates and is paid from the
+        # first step, so a stationary policy earns only the small alive bonus
+        # while any progress earns clearly more. Tracking and gait shaping are
+        # never gated on success, which would hide them until walking emerged.
+        progress_term = weighted_progress(float(np.clip(raw_delivery, -1., PROGRESS_CEILING)))
+        task = (PROGRESS_WEIGHT*progress_term + TRACKING_WEIGHT*tracking
+                + GAIT_WEIGHT*gait_score) if moving else (1.5*tracking + .5*gait_score)
+        costs = (.02*float(np.mean(np.square(np.clip(action, -1, 1))))
+                 + .05*min(4., float(np.mean(np.square(action_change))))
+                 + .02*min(16., float(np.mean(np.square(action_jerk))))
+                 + min(.2, slip_penalty) + min(.2, stand_penalty)
+                 + min(1., STABILITY_WEIGHT*stability_penalty))
+        reward = float(np.clip(ALIVE_REWARD + task + .2*posture - costs,
+                               REWARD_FLOOR, REWARD_CEILING))
         if fallen:
             reward = -FALL_PENALTY
         # A completed command segment must make net progress before the command
@@ -550,7 +563,7 @@ class WalkingEnv(gym.Env):
                 self.segment_progress/self.segment_expected, -1., 1.))
             segment_bonus = SEGMENT_PROGRESS_WEIGHT*weighted_progress(segment_ratio)
         if not fallen:
-            reward = float(np.clip(reward + segment_bonus, -FALL_PENALTY, 9.))
+            reward = float(np.clip(reward + segment_bonus, REWARD_FLOOR, REWARD_CEILING))
         if segment_boundary or truncated:
             self.segment_progress = self.segment_expected = 0.
         # A completed fixed-command episode must finish where it was going, not
@@ -559,7 +572,7 @@ class WalkingEnv(gym.Env):
             net_ratio = float(np.clip(self.progress_sum/self.expected_sum, -1., 1.))
             reward = float(np.clip(
                 reward + TERMINAL_PROGRESS_WEIGHT*weighted_progress(net_ratio),
-                -FALL_PENALTY, 9.))
+                REWARD_FLOOR, REWARD_CEILING))
         drift = standstill_drift(self.command, world_displacement)
         self.drift_sum += drift
         # Match progress: fixed world heading for pure translation, body frame
@@ -575,6 +588,7 @@ class WalkingEnv(gym.Env):
             "progress": progress, "expected_progress": expected,
             "yaw_progress": float(np.sign(self.command[2])*yaw_speed*PERIOD),
             "progress_ratio": progress_ratio, "net_progress": self.progress_sum,
+            "movement_deficit": deficit, "speed_error_ratio": speed_error,
             "expected_total": self.expected_sum, "target_speed": target_speed,
             "body_speed": float(np.linalg.norm(velocity[:2])),
             "translation_velocity_error": float(np.linalg.norm(velocity[:2]-body_command[:2])),

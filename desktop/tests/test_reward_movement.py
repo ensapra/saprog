@@ -73,7 +73,7 @@ class CommandSuccessTests(unittest.TestCase):
 
     def test_backward_progress_is_penalized_more_than_forward_is_rewarded(self):
         self.assertEqual(weighted_progress(.5), .5)
-        self.assertEqual(weighted_progress(-.5), -4.)
+        self.assertEqual(weighted_progress(-.5), -.75)
 
 
 class DirectionalProgressTests(unittest.TestCase):

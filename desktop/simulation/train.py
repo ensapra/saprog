@@ -17,6 +17,13 @@ from .training import (
 )
 
 PROGRESS_PREFIX = "SAPROG_TRAINING_PROGRESS "
+HIDDEN_LAYERS = [128, 128]
+# Wide enough initial exploration to produce real steps through the servo slew
+# limit (std ~0.6 of the action range); the entropy bonus keeps it from
+# collapsing onto the stand-still optimum early in training.
+LOG_STD_INIT = -.5
+ENTROPY_COEFFICIENT = .005
+ROLLOUT_STEPS = 512  # per worker; 4 workers give 2048 transitions per update
 
 
 def initialize_actor_from_policy(agent, policy, torch):
@@ -70,6 +77,8 @@ def argument_parser():
     parser.add_argument("--forward-speed", type=float, default=DEFAULT_TRAINING_SPEEDS[0])
     parser.add_argument("--side-speed", type=float, default=DEFAULT_TRAINING_SPEEDS[1])
     parser.add_argument("--turn-speed", type=float, default=DEFAULT_TRAINING_SPEEDS[2])
+    parser.add_argument("--no-gait-prior", action="store_true",
+                        help="learn joint targets without the open-loop trot prior")
     parser.add_argument("--resume", action="store_true",
                         help="restore latest PPO checkpoint; if absent, warm-start JSON actor only")
     return parser
@@ -126,7 +135,7 @@ def main(argv=None):
         options = dict(profile=bounds_profile(args.bounds) if args.bounds else None,
                        motions=args.motions, speed_levels=args.speed_levels,
                        forward_speed=args.forward_speed, side_speed=args.side_speed,
-                       turn_speed=args.turn_speed)
+                       turn_speed=args.turn_speed, gait_prior=not args.no_gait_prior)
         # Only rollouts warm up through the curriculum; evaluation keeps full coverage.
         rollout_options = {**options, "curriculum": True}
         env = evaluation_env = None
@@ -146,10 +155,14 @@ def main(argv=None):
                 print(f"Resuming latest PPO checkpoint {checkpoint}; actor/critic and optimizer "
                       "restored; simulation episodes restart.", flush=True)
             else:
-                agent = PPO("MlpPolicy", env, seed=args.seed, device=device, n_steps=512,
-                            batch_size=64, verbose=0,
-                            policy_kwargs={"net_arch": {"pi": [64, 64], "vf": [64, 64]},
-                                           "log_std_init": -1.5})
+                hidden = HIDDEN_LAYERS
+                if args.resume:
+                    # A warm start must reuse the saved actor's layer widths.
+                    hidden = [len(bias) for _, bias in Policy(args.output).layers[:2]]
+                agent = PPO("MlpPolicy", env, seed=args.seed, device=device, n_steps=ROLLOUT_STEPS,
+                            batch_size=128, ent_coef=ENTROPY_COEFFICIENT, verbose=0,
+                            policy_kwargs={"net_arch": {"pi": hidden, "vf": hidden},
+                                           "log_std_init": LOG_STD_INIT})
                 if args.resume:
                     agent.num_timesteps = initialize_actor_from_policy(agent, Policy(args.output), torch)
                     print(f"Warm-starting actor from {args.output}; critic and optimizer are new",

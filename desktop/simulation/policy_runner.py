@@ -16,6 +16,7 @@ from .policy import (
     Policy,
     action_targets,
     advance_gait_phase,
+    gait_prior,
     observation,
     projected_gravity,
     quaternion_heading,
@@ -230,7 +231,10 @@ class PolicyRunner(QObject):
             else:
                 obs = observation(q, self.previous_q, self.previous_action, self.command, dt)
             action = self.policy.predict(obs)
-            targets = action_targets(action, self.previous_target, self.bounds, self.policy.nominal)
+            prior = (gait_prior(self.gait_phase, self.command)
+                     if getattr(self.policy, "gait_prior", False) else None)
+            targets = action_targets(action, self.previous_target, self.bounds, self.policy.nominal,
+                                     prior=prior)
             self.pending = self.manager.publish_joint_command(SERVOS, targets.tolist(), POLICY_SPEED, self.torque)
             self.sent = now
             self.previous_q, self.previous_action, self.previous_target = q.copy(), action, targets

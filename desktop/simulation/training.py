@@ -12,6 +12,13 @@ CURRICULUM_WINDOW = 40
 CURRICULUM_STAGES = ("stand", "forward", "translation", "slow_turns", "full")
 DEFAULT_TRAINING_SPEEDS = (.1, .05, .4)
 MAX_TRAINING_SPEEDS = (.2, .05, .4)
+# The forward stage uses a real walking speed: a few cm/s can be "delivered" by
+# shuffling, which teaches nothing about stepping.
+FORWARD_STAGE_FACTORS = (.5, 1.)
+# Advancing needs sustained progress and some diagonal alternation, not a
+# polished trot; the later stages keep shaping the gait.
+CURRICULUM_PROGRESS = .5
+CURRICULUM_GAIT = .25
 
 
 def training_checkpoint_path(policy_path):
@@ -84,7 +91,8 @@ class CommandSampler:
         survival = sum(row[0] for row in self.outcomes)/len(self.outcomes)
         progress = sum(row[1] for row in self.outcomes)/len(self.outcomes)
         gait = sum(row[2] for row in self.outcomes)/len(self.outcomes)
-        competent = progress >= .95 if self.stage == 0 else progress >= .6 and gait >= .5
+        competent = (progress >= .95 if self.stage == 0 else
+                     progress >= CURRICULUM_PROGRESS and gait >= CURRICULUM_GAIT)
         if survival >= .95 and competent:
             self.stage += 1
             self.outcomes.clear()
@@ -137,7 +145,8 @@ class CommandSampler:
             return (0., 0., 0.)
         if self.stage == 1:
             # Forward first (or the sole enabled motion family).
-            factor = rng.uniform(.2, 1/3)
+            maximum = max(SPEED_FACTORS[level] for level in self.speed_levels)
+            factor = maximum*rng.uniform(*FORWARD_STAGE_FACTORS)
             axis = next(index for index, limit in enumerate(self.limits) if limit)
             command = [0., 0., 0.]
             command[axis] = self.limits[axis]*factor

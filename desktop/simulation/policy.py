@@ -20,6 +20,15 @@ GAIT_SPEED_GAIN = 2.
 GAIT_YAW_GAIN = .3
 GAIT_MIN_HZ = .8
 GAIT_MAX_HZ = 1.4
+# Open-loop trot prior: the policy learns residuals around a stepping-in-place
+# trot instead of discovering foot lift from scratch. Per-leg (x1, x2, x3)
+# offsets at full lift, measured from the model's kinematics: about 25 mm of
+# vertical foot travel with no fore/aft motion, identical for all four legs.
+GAIT_PRIOR_LIFT = (0., .14, .17)
+GAIT_PRIOR_VERSION = 1
+# Leg order follows SERVOS: front_right, back_right, front_left, back_left.
+# The front_right/back_left pair stands while sin(phase) >= 0.
+_GAIT_PRIOR_PAIR = np.array([1., -1., -1., 1.])
 HISTORY_LENGTH = 4
 FRAME_SIZE = 47
 OBSERVATION_SIZE = HISTORY_LENGTH * FRAME_SIZE
@@ -138,11 +147,30 @@ def observation(positions, previous_positions, previous_action, command, dt=PERI
     return np.concatenate((result, clock))
 
 
-def action_targets(action, previous_target, bounds, nominal=NOMINAL, speed=POLICY_SPEED):
+def gait_prior(phase, command):
+    """Joint offsets of the open-loop trot at `phase`; zero for a standstill command."""
+    command = np.asarray(command, dtype=float)
+    if not np.isfinite(phase) or command.shape != (3,) or not np.isfinite(command).all():
+        raise ValueError("Gait prior requires a finite phase and three-axis command")
+    if not np.any(np.abs(command) > 1e-3):
+        return np.zeros(12)
+    # Each pair swings during the half-cycle in which it is not expected to stand.
+    lift = np.maximum(0., -_GAIT_PRIOR_PAIR*np.sin(phase))
+    return np.kron(lift, np.asarray(GAIT_PRIOR_LIFT))
+
+
+def gait_prior_contract():
+    return {"version": GAIT_PRIOR_VERSION, "lift": list(GAIT_PRIOR_LIFT)}
+
+
+def action_targets(action, previous_target, bounds, nominal=NOMINAL, speed=POLICY_SPEED,
+                   prior=None):
     action = np.asarray(action, dtype=float)
     if action.shape != (12,) or not np.isfinite(action).all():
         raise ValueError("Policy action must contain twelve finite values")
     target = np.asarray(nominal) + ACTION_SCALE*np.clip(action, -1, 1)
+    if prior is not None:
+        target = target + np.asarray(prior, dtype=float)
     increment = speed*SPEED_UNIT*PERIOD
     target = previous_target + np.clip(target-previous_target, -increment, increment)
     return np.clip(target, bounds[:, 0], bounds[:, 1])
@@ -171,11 +199,21 @@ class Policy:
                 or np.any(self.bounds[:, 0] >= self.bounds[:, 1])
                 or np.any(self.nominal < self.bounds[:, 0]) or np.any(self.nominal > self.bounds[:, 1])):
             raise ValueError("Invalid policy nominal pose or bounds")
+        prior = doc.get("gait_prior")
+        if prior is not None and prior != gait_prior_contract():
+            raise ValueError("Policy gait prior does not match this controller")
+        self.gait_prior = prior is not None
         self.layers = []
         self.command_limits()
-        sizes = (self.observation_size, 64, 64, 12)
-        if len(doc["layers"]) != 3:
-            raise ValueError(f"Expected a {self.observation_size}/64/64/12 policy network")
+        if not isinstance(doc.get("layers"), list) or len(doc["layers"]) != 3:
+            raise ValueError(f"Expected a {self.observation_size}/hidden/hidden/12 policy network")
+        try:
+            hidden = [len(layer["bias"]) for layer in doc["layers"][:2]]
+        except (TypeError, KeyError):
+            raise ValueError("Invalid policy network parameters") from None
+        if any(size < 1 or size > 512 for size in hidden):
+            raise ValueError("Policy hidden layers must have 1..512 units")
+        sizes = (self.observation_size, *hidden, 12)
         for i, layer in enumerate(doc["layers"]):
             weight, bias = np.asarray(layer["weight"]), np.asarray(layer["bias"])
             if (weight.shape != (sizes[i+1], sizes[i]) or bias.shape != (sizes[i+1],)
@@ -277,6 +315,8 @@ def export_policy(agent, env, path):
         "layers": [{"weight": layer.weight.detach().cpu().numpy().tolist(),
                     "bias": layer.bias.detach().cpu().numpy().tolist()} for layer in layers],
     }
+    if getattr(env, "gait_prior", False):
+        document["gait_prior"] = gait_prior_contract()
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
