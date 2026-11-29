@@ -48,7 +48,7 @@ def evaluation_contract(env, seed, episodes):
             Path(module.__file__).read_text(encoding="utf-8")
             for module in (actuator, engine, environment, model, policy, training)
         ).encode()).hexdigest(),
-        "evaluation_version": 1,
+        "evaluation_version": 2,
         "commands": [list(command) for command in env.commands],
         "bounds": env.sim.bounds.tolist(), "nominal": env.sim.initial.tolist(),
         "episode_steps": env.max_steps, "seed": seed, "episodes_per_command": episodes,
@@ -57,10 +57,13 @@ def evaluation_contract(env, seed, episodes):
 
 
 def evaluate(agent, env, stop, *, seed=10000, episodes=2, heartbeat=lambda: None):
-    """Equal coverage of the environment's command set, using its unmodified reward."""
+    """Equal coverage of the command set, logging explicit directional results."""
     rows = []
     for command in env.commands:
         returns, lengths, failures = [], [], []
+        progress_total = expected_total = drift_total = 0.
+        speed_total = target_total = 0.
+        observed_steps = 0
         for episode in range(episodes):
             if stop.requested():
                 return None  # Partial coverage must never select a best policy.
@@ -70,8 +73,14 @@ def evaluate(agent, env, stop, *, seed=10000, episodes=2, heartbeat=lambda: None
                 if stop.requested():
                     return None
                 action, _ = agent.predict(obs, deterministic=True)
-                obs, reward, terminated, truncated, _ = env.step(action)
+                obs, reward, terminated, truncated, info = env.step(action)
                 total += float(reward)
+                observed_steps += 1
+                progress_total += float(info.get("progress", 0.))
+                expected_total += float(info.get("expected_progress", 0.))
+                drift_total += float(info.get("standstill_drift", 0.))
+                speed_total += float(info.get("body_speed", 0.))
+                target_total += float(info.get("target_speed", 0.))
                 heartbeat()
                 if terminated or truncated:
                     break
@@ -80,16 +89,46 @@ def evaluate(agent, env, stop, *, seed=10000, episodes=2, heartbeat=lambda: None
             returns.append(total)
             lengths.append(length)
             failures.append(bool(terminated))
-        rows.append({"command": list(command), "mean_return": sum(returns)/episodes,
-                     "mean_length": sum(lengths)/episodes,
-                     "termination_rate": sum(failures)/episodes})
+        rows.append({
+            "command": list(command), "mean_return": sum(returns)/episodes,
+            "mean_length": sum(lengths)/episodes,
+            "termination_rate": sum(failures)/episodes,
+            "fall_free_percent": round(100*(episodes-sum(failures))/episodes),
+            "progress_percent": (round(100*progress_total/expected_total)
+                                 if expected_total > 0 else None),
+            "net_progress": progress_total, "expected_progress": expected_total,
+            "mean_speed": speed_total/max(1, observed_steps),
+            "target_speed": target_total/max(1, observed_steps),
+            "standstill_drift": drift_total/episodes,
+        })
     if not rows:
         raise ValueError("Shared environment provides no evaluation commands")
-    return {"mean_return": sum(row["mean_return"] for row in rows)/len(rows),
-            "termination_rate": sum(row["termination_rate"] for row in rows)/len(rows),
-            "mean_length": sum(row["mean_length"] for row in rows)/len(rows),
-            "commands_evaluated": len(rows), "episodes": len(rows)*episodes,
-            "per_command": rows}
+    moving = [row for row in rows if row["progress_percent"] is not None]
+    stand = [row for row in rows if row["progress_percent"] is None]
+    expected_total = sum(row["expected_progress"] for row in moving)
+    return {
+        "mean_return": sum(row["mean_return"] for row in rows)/len(rows),
+        "termination_rate": sum(row["termination_rate"] for row in rows)/len(rows),
+        "mean_length": sum(row["mean_length"] for row in rows)/len(rows),
+        "fall_free_percent": round(sum(row["fall_free_percent"] for row in rows)/len(rows)),
+        "progress_percent": (round(100*sum(row["net_progress"] for row in moving)/expected_total)
+                             if expected_total > 0 else None),
+        "net_progress": sum(row["net_progress"] for row in moving),
+        "expected_progress": expected_total,
+        "standstill_drift": (sum(row["standstill_drift"] for row in stand)/len(stand)
+                             if stand else 0.),
+        "commands_evaluated": len(rows), "episodes": len(rows)*episodes,
+        "per_command": rows,
+    }
+
+
+def selection_score(result):
+    """Rank policies by commanded success, survival and stand stability."""
+    progress = result.get("progress_percent") or 0.
+    fall_free = result.get("fall_free_percent", 0.)
+    stand_drift = max(0., float(result.get("standstill_drift", 0.)))
+    stand_score = 1. / (1. + stand_drift/.02)
+    return (.6*progress/100. + .3*fall_free/100. + .1*stand_score)
 
 
 def atomic_json(path, value):
@@ -122,7 +161,8 @@ class TrainingSession:
             raise ValueError("Checkpoint task/evaluation contract changed (commands, reward, model, "
                              "bounds or evaluation protocol). Review it and start a new output run.")
         self.state = old or {"contract": contract, "run_id": uuid.uuid4().hex,
-                             "best_score": None, "last_evaluation": agent.num_timesteps}
+                             "best_score": None, "best_selection_score": None,
+                             "last_evaluation": agent.num_timesteps}
         if resume and not old:
             print("Legacy checkpoint/JSON: no task metadata; review compatibility. "
                   "Starting a new evaluation baseline.", flush=True)
@@ -132,6 +172,8 @@ class TrainingSession:
             best = json.loads(self.best_metrics.read_text(encoding="utf-8"))
             if best.get("run_id") == self.state["run_id"]:
                 self.state["best_score"] = best["mean_return"]
+                self.state["best_selection_score"] = best.get(
+                    "selection_score", selection_score(best))
         self.last_save = agent.num_timesteps
         self.saved_at = time.monotonic()
 
@@ -157,23 +199,28 @@ class TrainingSession:
 
         if result is None:
             return False
-        score = result["mean_return"]
-        if not math.isfinite(score):
+        mean_return = result["mean_return"]
+        if not math.isfinite(mean_return):
             raise ValueError("Cannot select a policy with a non-finite evaluation score")
-        result = {**result, "training_steps": self.agent.num_timesteps,
+        score = selection_score(result)
+        result = {**result, "selection_score": score,
+                  "training_steps": self.agent.num_timesteps,
                   "run_id": self.state["run_id"], "contract": self.state["contract"]}
-        improved = self.state["best_score"] is None or score > self.state["best_score"]
+        previous = self.state.get("best_selection_score")
+        improved = previous is None or score > previous
         self.output.parent.mkdir(parents=True, exist_ok=True)
         if improved:
-            previous_score = self.state["best_score"]
-            self.state["best_score"] = score
+            previous_return = self.state["best_score"]
+            self.state["best_score"] = mean_return
+            self.state["best_selection_score"] = score
             try:
                 atomic_checkpoint(self.agent, training_checkpoint_path(self.best))
                 export_policy(self.agent, self.env, self.best)
                 atomic_json(self.best_metrics, result)
             except BaseException:
                 # Do not persist a winning score for artifacts we failed to commit.
-                self.state["best_score"] = previous_score
+                self.state["best_score"] = previous_return
+                self.state["best_selection_score"] = previous
                 raise
         self.state["last_evaluation"] = self.agent.num_timesteps
         with self.history.open("a", encoding="utf-8") as stream:

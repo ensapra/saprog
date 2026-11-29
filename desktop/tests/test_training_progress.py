@@ -85,6 +85,7 @@ class TrainingProgressTests(unittest.TestCase):
 
     def test_train_passes_selected_motion_families_and_speed_levels(self):
         tab = self.tab
+        tab.resume_training.setChecked(False)
         tab.training_motions["forward_backward"].setChecked(False)
         tab.training_speed_levels["slow"].setChecked(False)
         tab.training_speed_levels["fast"].setChecked(False)
@@ -94,6 +95,7 @@ class TrainingProgressTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, patch.object(QProcess, "start") as start:
             tab.policy_path.setText(str(Path(folder) / "policy.json"))
             tab.train()
+            self.assertTrue(tab.direction_table.isEnabled())
             arguments = start.call_args.args[1]
             self.assertNotIn("--steps", arguments)
             self.assertEqual(arguments[arguments.index("--workers") + 1], "0")
@@ -106,9 +108,8 @@ class TrainingProgressTests(unittest.TestCase):
             self.assertEqual(arguments[arguments.index("--forward-speed") + 1], "0.12")
             self.assertEqual(arguments[arguments.index("--side-speed") + 1], "0.03")
             self.assertEqual(arguments[arguments.index("--turn-speed") + 1], "0.2")
-        tab.training.deleteLater()
-        tab.training = None
-        tab.stop_file.unlink(missing_ok=True)
+        tab.training_finished(0, None)
+        self.assertFalse(tab.direction_table.isEnabled())
         tab.stop_file = None
 
     @unittest.skipUnless(importlib.util.find_spec("stable_baselines3")
@@ -116,6 +117,7 @@ class TrainingProgressTests(unittest.TestCase):
     def test_real_training_can_stop_and_resume_from_checkpoint(self):
         tab = self.tab
         tab.continuous_training.setChecked(False)
+        tab.resume_training.setChecked(False)
         tab.training_workers.setValue(1)
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "policy.json"
@@ -160,12 +162,14 @@ class TrainingProgressTests(unittest.TestCase):
         tab.training_output((PROGRESS_PREFIX + json.dumps({
             "completed": 3_000_000_000, "total": None, "phase": "evaluating",
             "device": "cpu", "workers": 2, "steps_per_second": 123.4,
+            "best_selection": .81,
             "best_return": 10.5,
         }) + "\n").encode())
         self.assertIn("3,000,000,000 steps", tab.training_progress.text())
         self.assertIn("Evaluating", tab.training_progress.text())
         self.assertNotIn("%", tab.training_progress.text())
         self.assertIn("2 CPU workers", tab.training_details.text())
+        self.assertIn("Best selection: 0.81", tab.training_details.text())
 
     def test_shutdown_waits_for_safe_export_without_killing_process(self):
         tab = self.tab

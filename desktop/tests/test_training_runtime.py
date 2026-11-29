@@ -22,6 +22,7 @@ from simulation.training_runtime import (
     TrainingSession,
     atomic_checkpoint,
     evaluate,
+    selection_score,
     train_continuously,
 )
 
@@ -174,6 +175,39 @@ class EvaluationTests(unittest.TestCase):
             for command in env.commands for seed in (42, 43)])
         self.assertTrue(all(call.kwargs["deterministic"] for call in agent.predict.call_args_list))
 
+    def test_evaluation_logs_progress_survival_and_stand_drift(self):
+        stepping = iter([
+            ("observation", 1., False, False, {"progress": .005, "expected_progress": .005,
+                                               "body_speed": .1, "target_speed": .1,
+                                               "standstill_drift": 0.}),
+            ("observation", 1., False, True, {"progress": .005, "expected_progress": .005,
+                                              "body_speed": .1, "target_speed": .1,
+                                              "standstill_drift": 0.}),
+            ("observation", 1., False, False, {"progress": 0., "expected_progress": 0.,
+                                               "body_speed": 0., "target_speed": 0.,
+                                               "standstill_drift": .001}),
+            ("observation", 1., False, True, {"progress": 0., "expected_progress": 0.,
+                                              "body_speed": 0., "target_speed": 0.,
+                                              "standstill_drift": .001}),
+        ])
+        env = SimpleNamespace(commands=((.1, 0., 0.), (0., 0., 0.)), max_steps=2)
+        env.reset = Mock(return_value=("observation", {}))
+        env.step = Mock(side_effect=lambda action: next(stepping))
+        agent = Mock()
+        agent.predict.return_value = ("action", None)
+        result = evaluate(agent, env, StopRequest(), episodes=1)
+        self.assertEqual(result["progress_percent"], 100)
+        self.assertEqual(result["fall_free_percent"], 100)
+        self.assertEqual(result["per_command"][0]["net_progress"], .01)
+        self.assertIsNone(result["per_command"][1]["progress_percent"])
+        self.assertAlmostEqual(result["standstill_drift"], .002)
+
+    def test_selection_score_prefers_progress_survival_and_stand(self):
+        good = {"progress_percent": 90, "fall_free_percent": 100, "standstill_drift": 0.}
+        poor = {"progress_percent": 10, "fall_free_percent": 40, "standstill_drift": .05}
+        self.assertGreater(selection_score(good), selection_score(poor))
+        self.assertAlmostEqual(selection_score(good), .6*.9 + .3 + .1)
+
     def test_partial_evaluation_is_not_eligible(self):
         stop = StopRequest()
         agent = Mock()
@@ -192,8 +226,11 @@ class EvaluationTests(unittest.TestCase):
             agent = SimpleNamespace(num_timesteps=100)
             output = Path(folder)/"policy.json"
             session = TrainingSession(agent, None, output, {"commands": []})
-            self.assertTrue(session.record_evaluation({"mean_return": 10}))
-            self.assertFalse(session.record_evaluation({"mean_return": 9}))
+            self.assertTrue(session.record_evaluation(
+                {"mean_return": 10, "progress_percent": 40, "fall_free_percent": 80}))
+            # A higher return cannot outrank worse commanded progress and survival.
+            self.assertFalse(session.record_evaluation(
+                {"mean_return": 50, "progress_percent": 30, "fall_free_percent": 70}))
             self.assertFalse(session.record_evaluation(None))
             self.assertEqual(export.call_count, 1)
             self.assertEqual(export.call_args.args[2], session.best)
@@ -201,13 +238,16 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual(export.call_args.args[2], output)
             self.assertEqual(save.call_args.args[1], session.checkpoint)
             resumed = TrainingSession(agent, None, output, {"commands": []}, resume=True)
-            self.assertFalse(resumed.record_evaluation({"mean_return": 10}))
-            self.assertTrue(resumed.record_evaluation({"mean_return": 11}))
+            self.assertFalse(resumed.record_evaluation(
+                {"mean_return": 10, "progress_percent": 40, "fall_free_percent": 80}))
+            self.assertTrue(resumed.record_evaluation(
+                {"mean_return": 11, "progress_percent": 50, "fall_free_percent": 90}))
             with self.assertRaises(ValueError):
                 resumed.record_evaluation({"mean_return": float("nan")})
             save.side_effect = OSError("disk full")
             with self.assertRaisesRegex(OSError, "disk full"):
-                resumed.record_evaluation({"mean_return": 12})
+                resumed.record_evaluation(
+                    {"mean_return": 12, "progress_percent": 60, "fall_free_percent": 100})
             self.assertEqual(resumed.state["best_score"], 11)
 
 
@@ -301,7 +341,9 @@ class SpawnIntegrationTests(unittest.TestCase):
             self.assertEqual(checkpoint.num_timesteps, json.loads(output.read_text())["training_steps"])
             best = json.loads(output.with_name(output.name + ".best-evaluation.json").read_text())
             rows = [json.loads(line) for line in history.read_text().splitlines()]
-            self.assertEqual(best["mean_return"], max(row["mean_return"] for row in rows))
+            self.assertEqual(best["selection_score"],
+                             max(row["selection_score"] for row in rows))
+            self.assertIn("progress_percent", rows[0])
 
 
 if __name__ == "__main__":

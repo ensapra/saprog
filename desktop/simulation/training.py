@@ -6,6 +6,8 @@ from pathlib import Path
 MOTION_GROUPS = ("forward_backward", "side_to_side", "turning")
 SPEED_LEVELS = ("slow", "medium", "fast")
 SPEED_FACTORS = {"slow": 1 / 3, "medium": 2 / 3, "fast": 1.}
+# Internal sample counts for the optional curriculum. Evaluation is unaffected.
+CURRICULUM_STAGES = (500, 1500, 4000)
 DEFAULT_TRAINING_SPEEDS = (.1, .05, .4)
 MAX_TRAINING_SPEEDS = (.2, .05, .4)
 
@@ -57,7 +59,8 @@ def training_commands(motions=MOTION_GROUPS, speed_levels=SPEED_LEVELS, *,
 class CommandSampler:
     """Sample speed bands continuously, with standstill, pure and combined motion."""
 
-    def __init__(self, motions=MOTION_GROUPS, speed_levels=SPEED_LEVELS, **speeds):
+    def __init__(self, motions=MOTION_GROUPS, speed_levels=SPEED_LEVELS, *,
+                 curriculum=False, **speeds):
         self.anchors = training_commands(motions, speed_levels, **speeds)
         self.motions = tuple(motions)
         self.speed_levels = tuple(speed_levels)
@@ -65,12 +68,27 @@ class CommandSampler:
                             for key, default, motion in zip(
                                 ("forward_speed", "side_speed", "turn_speed"),
                                 DEFAULT_TRAINING_SPEEDS, MOTION_GROUPS))
+        self.curriculum = bool(curriculum)
+        self.sample_count = 0
 
-    def factor(self, rng):
-        high = SPEED_FACTORS[self.speed_levels[rng.integers(len(self.speed_levels))]]
+    def factor(self, rng, levels=None):
+        levels = levels or self.speed_levels
+        high = SPEED_FACTORS[levels[rng.integers(len(levels))]]
         return rng.uniform(high - 1/3, high)
 
-    def sample(self, rng):
+    def _translation(self, rng, levels=None):
+        if not any(self.limits[:2]):
+            return (0., 0.)
+        angle = rng.uniform(-math.pi, math.pi)
+        radius = self.factor(rng, levels)
+        if all(self.limits[:2]):
+            return (self.limits[0]*radius*math.cos(angle),
+                    self.limits[1]*radius*math.sin(angle))
+        if self.limits[0]:
+            return (self.limits[0]*radius*rng.choice((-1, 1)), 0.)
+        return (0., self.limits[1]*radius*rng.choice((-1, 1)))
+
+    def _full_sample(self, rng, levels=None):
         mode = rng.random()
         if mode < .1:
             return (0., 0., 0.)
@@ -80,17 +98,38 @@ class CommandSampler:
         translate = mode >= .5 or mode < .3 or not self.limits[2]
         turn = mode >= .3 or not any(self.limits[:2])
         if translate and any(self.limits[:2]):
-            angle = rng.uniform(-math.pi, math.pi)
-            radius = self.factor(rng)
-            if all(self.limits[:2]):
-                x, y = self.limits[0]*radius*math.cos(angle), self.limits[1]*radius*math.sin(angle)
-            elif self.limits[0]:
-                x = self.limits[0]*radius*rng.choice((-1, 1))
-            else:
-                y = self.limits[1]*radius*rng.choice((-1, 1))
+            x, y = self._translation(rng, levels)
         if turn and self.limits[2]:
-            yaw = self.limits[2]*self.factor(rng)*rng.choice((-1, 1))
+            yaw = self.limits[2]*self.factor(rng, levels)*rng.choice((-1, 1))
         return (x, y, yaw)
+
+    def _curriculum_sample(self, rng):
+        count = self.sample_count
+        if count < CURRICULUM_STAGES[0]:
+            if rng.random() < .25 or not any(self.limits[:2]):
+                return (0., 0., 0.)
+            axis = 0 if self.limits[0] else 1
+            radius = rng.uniform(.1, 1/3)
+            value = self.limits[axis]*radius*rng.choice((-1, 1))
+            return (value, 0., 0.) if axis == 0 else (0., value, 0.)
+        if count < CURRICULUM_STAGES[1]:
+            if rng.random() < .15 or not any(self.limits[:2]):
+                return (0., 0., 0.)
+            x, y = self._translation(rng, ("slow", "medium"))
+            return (x, y, 0.)
+        if count < CURRICULUM_STAGES[2]:
+            if rng.random() < .1:
+                return (0., 0., 0.)
+            if self.limits[2] and rng.random() < .25:
+                return (0., 0., self.limits[2]*self.factor(rng)*rng.choice((-1, 1)))
+            return self._full_sample(rng, ("slow", "medium"))
+        return self._full_sample(rng)
+
+    def sample(self, rng):
+        self.sample_count += 1
+        if self.curriculum:
+            return self._curriculum_sample(rng)
+        return self._full_sample(rng)
 
     def metadata(self):
         maximum = max(SPEED_FACTORS[level] for level in self.speed_levels)

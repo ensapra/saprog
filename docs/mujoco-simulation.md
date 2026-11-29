@@ -43,8 +43,10 @@ for simulation and walking-policy training.
 
 The display reports simulation time, body height/tilt, largest tracking error,
 saturated motor count and contact count. Contacts count all contact points, not
-the number of grounded feet. Hiding the tab suspends its rendering, while physics
-and existing animation playback can continue. Reset and stop cancel policies.
+the number of grounded feet. Static explanations live in tooltips on the relevant
+controls instead of inline labels, keeping the simulator view and side tabs
+compact. Hiding the tab suspends its rendering, while physics and existing
+animation playback can continue. Reset and stop cancel policies.
 
 ## Use the same gamepad mappings
 
@@ -111,8 +113,9 @@ an incompatible build or missing device produces a logged CPU fallback. Explicit
 CUDA selection fails clearly if unusable. This small PPO network may run faster
 on CPU, so compare the reported steps/second with **cpu** selected. No GPU speedup
 is assumed. Progress includes session steps, lifetime steps, elapsed seconds,
-throughput (including evaluation/save overhead), selected resources and best
-measured evaluation return. Continuous progress has no invented percentage.
+throughput (including evaluation/save overhead), selected resources, best
+selection score and best mean evaluation return. Continuous progress has no
+invented percentage.
 Bounded runs round up to a full rollout of 512 steps per worker.
 
 **Stop training + export**, the CLI stop file, Ctrl+C, SIGTERM, and Windows
@@ -155,27 +158,124 @@ and use a new output path instead of comparing incompatible experiments. Use a
 separate output path for independent runs; do not run two trainers against one path.
 
 Every 25,000 transitions (rounded to a rollout boundary), evaluation runs the
-**shared environment's complete deterministic evaluation probe set** with its unchanged reward,
-deterministic policy actions, and two fixed randomization seeds per command. The
-report contains mean episode return, episode length, termination rate and all
-per-command results. The maximum mean return across this fixed protocol selects
-the best policy; incomplete evaluations never qualify. This is a measurement of
-the existing task, not a new reward or hardware certification. In particular,
-standing still can earn positive reward even for motion requests, so inspect command
-coverage and locomotion behavior before interpreting a high return as walking.
-The reward is unchanged despite the expanded command coverage.
+**shared environment's complete deterministic 55-probe set** with the same reward
+used during training, deterministic policy actions, and two fixed randomization
+seeds per command. The report keeps mean return, episode length and termination
+rate, and now also logs fall-free percentage, directional progress percentage,
+net and expected progress, mean and target horizontal speed and zero-command
+drift, both per command and in aggregate. The best policy is selected by a
+`selection_score` of **60% directional progress + 30% fall-free episodes + 10%
+stand stability** (drift compared with a 0.02 m scale); mean return is still
+recorded for continuity but no longer decides the winner. Incomplete evaluations
+never qualify. This is a measurement of the trained task, not hardware
+certification.
+
+Rollouts may use an internal curriculum; evaluation never does. The optional
+sampler starts with standstill and slow cardinal forward/side commands, adds all
+slow/medium horizontal directions, then adds slow/medium turns, and only after
+4,000 samples uses the full continuous distribution. Thresholds are internal
+sample counts (500, 1,500, 4,000), not changes to the deterministic probes or
+the per-command report. The command space remains shared across all directions.
+
+The shared reward now gates tracking and uprightness by delivered command
+success: an idle or backward policy cannot collect the full bonuses just for
+holding a level pose. Backward progress is penalized twice as strongly as
+forward progress is rewarded, and a rolling one-second progress window catches
+short bursts that end near the start. Near-fall tilt/height, vertical speed and
+angular acceleration are shaped before the hard fall threshold. Foot contacts
+score support, left/right balance, swing clearance and duty cycle, and dragging
+a grounded foot is penalized. Absolute horizontal speed error is penalized
+against the requested magnitude, so unbounded speed is not the goal. Progress is
+measured in the world for pure translation and in the body frame when translation
+is combined with yaw, so a commanded curve is judged correctly. A completed
+fixed-command episode still receives a net-progress bonus/penalty. Together
+these terms make sustained motion along the requested direction worth more than
+standing still, oscillating or merely matching instantaneous velocity. Because
+`evaluation_contract()` hashes `environment.py` and `training.py`, and
+`evaluation_version` is now 2, this change invalidates resume from checkpoints
+created with the older task source; use a new output path for a fresh run instead
+of comparing incompatible scores.
 
 Artifacts for an output named `walk.json` are:
 
 - `walk.json` and `walk.json.ppo.zip`: latest exported policy and recovery checkpoint.
-- `walk.best.json` and `walk.best.json.ppo.zip`: highest evaluated policy and its checkpoint.
-- `walk.json.best-evaluation.json`: best score, task/protocol, run ID and step count.
+- `walk.best.json` and `walk.best.json.ppo.zip`: highest selection score policy and its checkpoint.
+- `walk.json.best-evaluation.json`: best selection score and return, task/protocol, run ID and step count.
 - `walk.json.evaluations.jsonl`: append-only evaluation history, including per-command results.
 
 Best artifacts are written only after a complete evaluation. A new run has a new
 run ID; historical evaluation rows and any prior best artifacts at a reused path
-remain identifiable by run ID until replaced. Resume preserves the best score.
+remain identifiable by run ID until replaced. Resume preserves the best selection
+score and mean return.
 Nothing deploys policies to the physical robot or changes controller assignments.
+
+### Live policy preview during training
+
+**Preview each saved policy in the simulator** is a purely visual tracker that can
+be enabled or disabled at any point, before or while training. Training continues
+in its own process: the preview never pauses it, changes its settings, or feeds
+any value back. The preview creates an independent headless `WalkingEnv` and a
+read-only policy loader. Each time the exported JSON checkpoint is replaced, it
+starts a fresh sweep: every episode resets to the nominal pose and follows one of
+the deterministic commands saved in that export, repeating the whole sweep until
+a newer checkpoint appears. While enabled, the embedded 3D view follows the
+preview simulation; disabling the checkbox returns it to the interactive
+simulation. Turning **Render preview** off keeps the numeric scores without
+rendering.
+
+The status line and two bars report:
+
+- **Fall-free episodes**: percentage of completed episodes that did not end in a
+  fall.
+- **Directional progress**: net displacement along each commanded direction
+  divided by the distance a perfect policy would cover in the same time.
+  100% means it kept traveling where requested; 0% means it ended where it began
+  even if instantaneous speed looked good, and negative means it moved the
+  wrong way. This is a simulation measurement, not a hardware guarantee.
+- Mean episode return, its change from the previous completed sweep, and the best
+  completed sweep, plus instantaneous tracking %, measured versus commanded
+  horizontal speed (m/s) and net progress in metres.
+- **Per-direction policy results**: a table in the **Walking / RL** tab with one
+  row per saved probe, showing tracking %, directional progress %, net progress
+  in metres, measured and target speed, and fall-free %. For the zero-command
+  probe the net column shows total drift instead. The table sits inside the left
+  tab, so the simulator preview keeps its original size, and it is enabled only
+  while a training process is running. Every moving row should show real
+  displacement in the requested direction, not just speed. This prevents one
+  strong direction from hiding a failing one in the aggregate average.
+
+Scores are published only after a complete sweep of every saved probe, two
+episodes per command by default. Until then the status line shows completed
+episodes, partial return, partial tracking, partial progress and partial speed;
+the progress bar and the per-direction table also show partial values. The sweep
+is intentionally long: with the full probe set it takes far longer than the
+default 60-second/10,000-step checkpoint interval, so continuous training will
+usually restart the preview before a completed score is reached. This does not
+alter training or its evaluation protocol. Progress is reported separately from
+return and instantaneous speed so an idle or oscillating policy cannot look
+successful just by staying upright or matching speed.
+
+### Testing every direction manually
+
+**Test all directions** is a separate manual visual check. It reads the same
+`training_commands` probes saved in the selected policy export and drives the
+interactive simulator through them one at a time, for about ten seconds each or
+until a fall. Before every probe the policy runner is stopped, the simulation is
+reset to the nominal pose with a fresh feedback stamp, and then the next saved
+command is applied. This uses the same `PolicyRunner` as **Run policy in
+simulation**, not a second headless environment, and it never writes to the
+policy or the trainer. It is a visual check rather than the official two-episode
+evaluation score.
+
+The same **Per-direction policy results** table in the **Walking / RL** tab fills
+in as the sweep runs, although it stays disabled unless a training process is
+active. It shows velocity tracking, directional progress %, net travel in metres,
+mean and target horizontal speed and fall-free percentage for each command,
+including the zero-command standstill probe. **Stop policy** ends both the single-command
+runner and the manual sweep; enabling the live preview or stopping the
+simulation also ends the sweep. To test a single direction instead, set the two unused spinboxes to zero
+and use **Run policy in simulation**; the three fields are one signed command
+vector, so their defaults combine forward, side and turn motion.
 
 Equivalent PowerShell command (continuous):
 
@@ -204,13 +304,26 @@ The Gymnasium task has twelve continuous actions, a 50 ms control period and
 1 ms physics steps. The 39 observations contain logical positions, finite-difference
 joint velocities, previous actions and requested forward/side/yaw velocity. It
 requires no synthetic root velocity or optional IMU input on hardware. Reward
-uses simulator-only body velocity tracking, uprightness, action smoothness and
-motor work; falling ends an episode. Motor strength and floor friction vary
-between episodes. The reward also discourages action jerk and encourages
-opposite-phase diagonal shoulder motion, corresponding to a trot-like dog gait,
-while penalizing splitting within each diagonal pair. This is a baseline
-proprioceptive walking task, without terrain,
-latency, sensor-noise, supply or cable models. The knee links have configurable
+uses simulator-only body velocity tracking, base levelness, action smoothness and
+motor work, net directional displacement and its completed-episode total;
+falling ends an episode. A movement-deficit term penalizes an unmet
+nonzero translation or yaw request, so standing still is not rewarded when
+motion is requested. Tracking and upright bonuses are gated by delivered
+progress, backward progress costs more than forward progress earns, and a
+rolling one-second window rewards sustained travel rather than a final-position
+coincidence. Speed error is measured against the requested magnitude, not the
+largest speed the policy can produce. Near-fall tilt/height, vertical rate and
+angular acceleration are penalized before the hard fall threshold. Foot contacts
+contribute support, balance, swing clearance and duty-cycle terms, while foot
+slip is penalized. The top/base is kept flat by a strong upright reward, a
+continuous tilt penalty, roll/pitch-rate damping and a larger fall penalty. With
+a zero command the policy is also penalized for departing from the nominal stand
+pose, so it settles upright instead of going limp or flipping. Motor strength
+and floor friction vary between episodes. The reward also discourages action
+jerk and encourages opposite-phase diagonal shoulder motion, corresponding to a
+trot-like dog gait, while penalizing splitting within each diagonal pair. This
+is a baseline proprioceptive walking task, without terrain, latency,
+sensor-noise, supply or cable models. The knee links have configurable
 compliance, as described below.
 
 Each action offsets the nominal pose by at most 0.35 radians. The shared action
@@ -282,7 +395,8 @@ Legacy training command metadata supplies conservative component limits; files
 without it use the original default speeds. This permits continuous commands but
 does not make an older policy trained only on cardinal directions competent at
 diagonals or combined turns. Continue training with all motion families and speed
-bands, then evaluate tracking and balance in simulation before physical use.
+bands, then evaluate tracking, net directional progress and balance in simulation
+before physical use.
 
 This provides a shared execution interface, not a guarantee of physical balance.
 The controller's assumptions need validation against the actual supported robot

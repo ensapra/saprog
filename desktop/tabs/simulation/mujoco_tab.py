@@ -27,11 +27,15 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSpinBox,
     QTabWidget,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 from simulation.model import BOUNDS, ROOT, bounds_profile
+from simulation.live_policy import LivePolicyEvaluation
 from simulation.policy_runner import PolicyRunner
+from simulation.policy_sweep import PolicySweep
 from simulation.resources import available_cpus, worker_count
 from simulation.runtime import SimulationManager, attach_simulation
 from simulation.train import PROGRESS_PREFIX
@@ -96,12 +100,23 @@ class MuJoCoTab(QWidget):
         self.manager = attach_simulation(ros_manager) if ros_manager is not None else SimulationManager(self)
         self.playback = ControllerPlayback(self.manager, ROOT / "snapshots", self, clock=self.manager.clock)
         self.policy = PolicyRunner(self.manager, self)
+        self.sweep = PolicySweep(self.manager, self)
+        self.sweep.progress.connect(self.show_direction_rows)
+        self.sweep.status.connect(lambda text: self.status.setText(text))
         self.training = None
         self.training_buffer = b""
         self.training_completed = 0
         self.training_total = 0
+        self.live_policy_evaluation = None
+        self.live_policy_path = None
+        self.live_policy_stamp = None
+        self.live_policy_steps = 0
+        self.live_last_score = None
+        self.live_best_score = None
+        self.live_reported_episodes = -1
         self.stop_file = None
         self.renderer = None
+        self.render_model = None
         self.release_on_end = False
         self.elevation = -25.
         self.camera_timer = QTimer(self)
@@ -111,12 +126,11 @@ class MuJoCoTab(QWidget):
         outer = QVBoxLayout(self)
         title = QLabel("Simulation · MuJoCo")
         title.setObjectName("title")
+        title.setToolTip("Native physics with gravity, contacts and calibrated AX-style motors. "
+                         "Controller → MuJoCo simulation reuses gamepad mappings. The viewer is "
+                         "optional; training always runs headless.")
+        self.title = title
         outer.addWidget(title)
-        hint = QLabel("Native physics with gravity, contacts and calibrated AX-style motors. "
-                      "Use Controller → MuJoCo simulation to play your existing gamepad mappings. "
-                      "The viewer is optional; training always runs headless.")
-        hint.setWordWrap(True)
-        outer.addWidget(hint)
         controls = QHBoxLayout()
         for text, action in (("Start", self.start), ("Pause / resume", self.pause),
                              ("Reset / drop", self.reset), ("Stop", self.manager.stop)):
@@ -135,6 +149,43 @@ class MuJoCoTab(QWidget):
         self.training_progress.setToolTip("Completed training steps; this does not measure walking quality.")
         self.training_progress.hide()
         outer.addWidget(self.training_progress)
+        self.live_policy_preview = QCheckBox("Preview each saved policy in the simulator")
+        self.live_policy_preview.setToolTip(
+            "Runs a separate MuJoCo evaluation of each exported checkpoint. "
+            "It only reads policy files and never pauses or changes training.")
+        outer.addWidget(self.live_policy_preview)
+        self.live_policy_score = QProgressBar()
+        self.live_policy_score.setAccessibleName("Policy fall-free evaluation percentage")
+        self.live_policy_score.setRange(0, 100)
+        self.live_policy_score.setValue(0)
+        self.live_policy_score.setFormat("Fall-free episodes: --")
+        self.live_policy_score.setToolTip(
+            "Percentage of evaluation episodes completed without a fall. "
+            "This is a simulation metric, not a hardware safety guarantee.")
+        outer.addWidget(self.live_policy_score)
+        self.live_progress_score = QProgressBar()
+        self.live_progress_score.setAccessibleName("Policy directional progress percentage")
+        self.live_progress_score.setRange(0, 100)
+        self.live_progress_score.setValue(0)
+        self.live_progress_score.setFormat("Directional progress: --")
+        self.live_progress_score.setToolTip(
+            "Net displacement along each commanded direction divided by the distance a "
+            "perfect policy would cover. 100% means it kept traveling where requested, "
+            "not merely matching speed in place.")
+        outer.addWidget(self.live_progress_score)
+        self.live_policy_status = QLabel("Live policy preview is off.")
+        self.live_policy_status.setWordWrap(True)
+        self.live_policy_status.setToolTip(
+            "Tracking is instantaneous body velocity; progress is net travel in the "
+            "commanded direction. Both are measured in simulation only.")
+        outer.addWidget(self.live_policy_status)
+        self.live_policy_preview.toggled.connect(self.set_live_policy_preview)
+        self.live_policy_poll_timer = QTimer(self)
+        self.live_policy_poll_timer.setInterval(1000)
+        self.live_policy_poll_timer.timeout.connect(self.poll_live_policy)
+        self.live_policy_step_timer = QTimer(self)
+        self.live_policy_step_timer.setInterval(50)
+        self.live_policy_step_timer.timeout.connect(self.step_live_policy)
         tabs = self.tabs = QTabWidget()
         content = QHBoxLayout()
         content.addWidget(tabs, 1)
@@ -171,6 +222,7 @@ class MuJoCoTab(QWidget):
         motion_layout = QVBoxLayout(motion)
         self.animation_filter = QLineEdit()
         self.animation_filter.setPlaceholderText("Filter snapshots and sequences…")
+        self.animation_filter.setToolTip("Filter saved snapshot and sequence filenames.")
         self.animation_filter.textChanged.connect(self.filter_animations)
         motion_layout.addWidget(self.animation_filter)
         self.animation_lists = {}
@@ -180,7 +232,9 @@ class MuJoCoTab(QWidget):
             group_layout = QVBoxLayout(group)
             widget = QListWidget()
             widget.setAccessibleName(title)
-            widget.setToolTip("Click an animation to play it from the robot's current pose.")
+            widget.setToolTip("Click an animation to play it from the robot's current pose. "
+                              "Gravity and contacts are always active; sequences use their saved "
+                              "transitions, waits, loop and end-torque settings.")
             widget.setMinimumHeight(200)
             widget.itemClicked.connect(lambda item, k=kind: self.perform(
                 lambda: self.play_animation(k, item.data(Qt.ItemDataRole.UserRole))))
@@ -188,7 +242,8 @@ class MuJoCoTab(QWidget):
             self.animation_lists[kind] = widget
             lists.addWidget(group)
         motion_layout.addLayout(lists, 1)
-        self.active_animation = QLabel("Click a snapshot or sequence to play it under physics.")
+        self.active_animation = QLabel("")
+        self.active_animation.setToolTip("Currently playing snapshot or sequence.")
         self.active_animation.setWordWrap(True)
         motion_layout.addWidget(self.active_animation)
         settings = self.animation_settings = QFormLayout()
@@ -220,11 +275,6 @@ class MuJoCoTab(QWidget):
         self.repeat.setToolTip("Also loop sequences whose saved loop setting is off.")
         motion_layout.addWidget(self.repeat)
         self._update_animation_settings()
-        motion_hint = QLabel("Gravity and contacts are always active. Switching animations moves "
-                             "from the current pose using motor speed and torque. Sequences use "
-                             "their saved transitions, waits, loop and end-torque settings.")
-        motion_hint.setWordWrap(True)
-        motion_layout.addWidget(motion_hint)
         tabs.addTab(motion, "Animations")
         self.refresh_animations()
 
@@ -232,6 +282,12 @@ class MuJoCoTab(QWidget):
         learning_form = self.learning_form = QFormLayout(learning)
         self.bounds = self.path_field(learning_form, "Training bounds profile", BOUNDS, "JSON (*.json)")
         self.policy_path = self.path_field(learning_form, "Policy export / playback", ROOT / "policies/walk.json", "JSON (*.json)")
+        self.policy_path.setToolTip(
+            "One shared, command-conditioned exported policy is trained across the selected "
+            "motions, speed bands, standstill and command transitions. Training uses the selected "
+            "bounds, bundled URDF and nominal pose in a separate free-body environment. Exports "
+            "can be assigned to continuous or directional Controller bindings; completing "
+            "training does not certify a stable gait.")
         motion_options = QGroupBox("Motion families")
         motion_layout = QHBoxLayout(motion_options)
         motion_labels = {
@@ -247,6 +303,11 @@ class MuJoCoTab(QWidget):
             motion_layout.addWidget(checkbox)
         learning_form.addRow(motion_options)
         speed_options = QGroupBox("Training speed bands")
+        speed_options.setToolTip(
+            "One exported policy is trained across the selected motions. Each speed field's "
+            "absolute value is that axis's maximum; both directions and all selected bands are "
+            "sampled, including diagonals and simultaneous turning. Run policy in simulation "
+            "uses the three fields as one signed command; zero the unused axes for a one-axis test.")
         speed_layout = QHBoxLayout(speed_options)
         speed_labels = {"slow": "Slow (0–1/3)", "medium": "Medium (1/3–2/3)", "fast": "Fast (2/3–full)"}
         self.training_speed_levels = {}
@@ -275,7 +336,9 @@ class MuJoCoTab(QWidget):
         self.training_steps.setToolTip(
             "When continuing a run, this is the number of additional steps to train.")
         learning_form.addRow("PPO steps this run", self.training_steps)
-        self.training_details = QLabel("Resources and evaluation results appear when training starts.")
+        self.training_details = QLabel("")
+        self.training_details.setToolTip(
+            "Live device, workers, throughput, best selection score and evaluation return.")
         self.training_details.setWordWrap(True)
         learning_form.addRow(self.training_details)
         self.command = []
@@ -297,14 +360,6 @@ class MuJoCoTab(QWidget):
             checkbox.toggled.connect(self._update_training_visibility)
         self.continuous_training.toggled.connect(self._update_training_visibility)
         self._update_training_visibility()
-        speed_hint = QLabel(
-            "One exported policy is trained across the selected motions. Training treats each "
-            "speed field's absolute value as that axis's maximum, and samples both directions "
-            "throughout the selected speed bands, including diagonals and simultaneous turning. "
-            "Run policy in simulation uses all three fields as "
-            "signed components of one command; set the other axes to zero for a one-axis test.")
-        speed_hint.setWordWrap(True)
-        learning_form.addRow(speed_hint)
         self.resume_training = QCheckBox("Continue previous training")
         self.resume_training.setChecked(True)
         self.resume_training.setToolTip(
@@ -315,25 +370,28 @@ class MuJoCoTab(QWidget):
         self.button(training_row, "Train PPO", self.train)
         self.button(training_row, "Stop training + export", self.stop_training)
         learning_form.addRow(training_row)
+        self.direction_table = QTableWidget(0, 7)
+        self.direction_table.setHorizontalHeaderLabels([
+            "Command (vx, vy, yaw)", "Track %", "Progress %", "Net / drift m",
+            "Speed m/s", "Target m/s", "Fall-free %"])
+        self.direction_table.setAccessibleName("Per-direction policy results")
+        self.direction_table.setToolTip(
+            "Progress % is net travel along the commanded direction versus expected "
+            "distance; Net / drift m is signed progress for moving commands and total "
+            "drift for standstill. Enabled while training runs.")
+        self.direction_table.horizontalHeader().setStretchLastSection(True)
+        self.direction_table.setMaximumHeight(150)
+        self.direction_table.setEnabled(False)
+        learning_form.addRow(self.direction_table)
         training_row = QHBoxLayout()
         self.button(training_row, "Run policy in simulation", self.run_policy)
-        self.button(training_row, "Stop policy", self.policy.stop)
+        self.button(training_row, "Test all directions", self.run_all_directions)
+        self.button(training_row, "Stop policy", self.stop_policy)
         learning_form.addRow(training_row)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(150)
         learning_form.addRow(self.log)
-        description = QLabel("Training samples continuous horizontal directions and combined turns. "
-                             "Slow, medium and fast select the lower, middle and upper thirds "
-                             "of each speed range. Standstill and command transitions are included. The exported "
-                             "file is one shared policy conditioned on the requested forward, side "
-                             "and turn speeds, not a separate policy per direction. Training uses "
-                             "the selected offline bounds, bundled URDF and nominal pose in a "
-                             "separate free-body environment. Exports can be assigned to continuous "
-                             "policy control or directional bindings in Controller. Training completion does not certify "
-                             "a stable gait.")
-        description.setWordWrap(True)
-        learning_form.addRow(description)
         tabs.addTab(learning, "Walking / RL")
         for index in range(tabs.count()):
             page, label = tabs.widget(index), tabs.tabText(index)
@@ -405,6 +463,7 @@ class MuJoCoTab(QWidget):
         self.release_on_end = False
         self.playback.stop("Motion stopped; existing servo targets remain active")
         self.policy.stop()
+        self.sweep.stop()
 
     def refresh_animations(self):
         for kind, widget in self.animation_lists.items():
@@ -482,16 +541,53 @@ class MuJoCoTab(QWidget):
 
     def run_policy(self):
         self.stop_motion()
+        self.sweep.stop()
         self.policy.start("simulation", self.policy_path.text(),
                           command=[field.value() for field in self.command], torque=1023)
+
+    def run_all_directions(self):
+        self.stop_motion()
+        self.policy.stop()
+        self.live_policy_preview.setChecked(False)
+        try:
+            self.sweep.start("simulation-sweep", self.policy_path.text())
+        except (OSError, ValueError) as error:
+            self.status.setText(f"Direction sweep could not start: {error}")
+
+    def stop_policy(self):
+        self.policy.stop()
+        self.sweep.stop()
+
+    def update_direction_table_state(self):
+        self.direction_table.setEnabled(self.training is not None)
+
+    def show_direction_rows(self, rows):
+        table = self.direction_table
+        table.setRowCount(len(rows))
+        for index, row in enumerate(rows):
+            command = row["command"]
+            progress = row.get("progress_percent")
+            moving = progress is not None
+            distance = row["net_progress"] if moving else row["standstill_drift"]
+            distance_text = f"{distance:+.3f}" if moving else f"{distance:.3f}"
+            values = (f"{command[0]:+.3f}, {command[1]:+.3f}, {command[2]:+.3f}",
+                      f"{row['tracking_percent']}%",
+                      "—" if progress is None else f"{progress}%", distance_text,
+                      f"{row['mean_speed']:.3f}", f"{row['target_speed']:.3f}",
+                      f"{row['fall_free_percent']}%")
+            for column, text in enumerate(values):
+                table.setItem(index, column, QTableWidgetItem(text))
 
     def state_changed(self):
         if self.renderer is not None:
             self.renderer.close()
             self.renderer = None
+            self.render_model = None
         if self.manager.engine is None:
+            self.sweep.stop()
             self.metrics.setText("Simulation stopped")
-            self.preview.setText("Simulation stopped")
+            if self.live_policy_evaluation is None:
+                self.preview.setText("Simulation stopped")
 
     def update_metrics(self, data):
         self.metrics.setText(f"Time {data['time']:.2f} s · Height {data['height']:.3f} m · "
@@ -511,10 +607,17 @@ class MuJoCoTab(QWidget):
             self.camera_timer.start()
 
     def render_view(self):
-        if self.render_enabled.isChecked() and self.isVisible() and self.manager.engine is not None:
+        evaluation = self.live_policy_evaluation
+        engine = (evaluation.env.sim if evaluation is not None
+                  and self.live_policy_preview.isChecked() else self.manager.engine)
+        if self.render_enabled.isChecked() and self.isVisible() and engine is not None:
             try:
                 import mujoco
-                engine = self.manager.engine
+                if self.render_model is not engine.model:
+                    if self.renderer is not None:
+                        self.renderer.close()
+                    self.renderer = None
+                    self.render_model = engine.model
                 if self.renderer is None:
                     self.renderer = mujoco.Renderer(engine.model, height=420, width=560)
                 camera = mujoco.MjvCamera()
@@ -533,6 +636,137 @@ class MuJoCoTab(QWidget):
             except (RuntimeError, ValueError, ImportError) as error:
                 self.render_enabled.setChecked(False)
                 self.status.setText(f"Rendering disabled: {error}. Headless physics remains available.")
+
+    def set_live_policy_preview(self, enabled):
+        if enabled:
+            self.sweep.stop()
+            self.live_policy_stamp = None
+            self.live_policy_path = None
+            self.live_policy_poll_timer.start()
+            self.poll_live_policy()
+            return
+        self.live_policy_poll_timer.stop()
+        self.live_policy_step_timer.stop()
+        if self.live_policy_evaluation is not None:
+            self.live_policy_evaluation.close()
+            self.live_policy_evaluation = None
+        self.live_policy_stamp = None
+        self.live_policy_path = None
+        if self.renderer is not None:
+            self.renderer.close()
+            self.renderer = None
+            self.render_model = None
+        self.live_policy_score.setValue(0)
+        self.live_policy_score.setFormat("Fall-free episodes: --")
+        self.live_progress_score.setValue(0)
+        self.live_progress_score.setFormat("Directional progress: --")
+        self.live_policy_status.setText("Live policy preview is off.")
+        self.render_view()
+
+    def poll_live_policy(self):
+        if not self.live_policy_preview.isChecked():
+            return
+        path = Path(self.policy_path.text()).resolve()
+        stamp = None
+        if not path.is_file():
+            self.live_policy_status.setText(f"Waiting for exported policy: {path.name}")
+            return
+        try:
+            stat = path.stat()
+            stamp = (stat.st_mtime_ns, stat.st_size)
+            if path == self.live_policy_path and stamp == self.live_policy_stamp:
+                return
+            if self.live_policy_path is not None and path != self.live_policy_path:
+                self.live_last_score = self.live_best_score = None
+            evaluation = LivePolicyEvaluation.from_policy(path, bounds_profile(self.bounds.text()))
+        except (OSError, ValueError, RuntimeError, ImportError, KeyError, TypeError) as error:
+            self.live_policy_status.setText(f"Policy preview could not load: {error}")
+            if stamp is not None and path == self.live_policy_path:
+                self.live_policy_stamp = stamp
+            return
+        if self.live_policy_evaluation is not None:
+            self.live_policy_evaluation.close()
+        self.live_policy_path, self.live_policy_stamp = path, stamp
+        self.live_policy_evaluation = evaluation
+        self.live_policy_steps = evaluation.policy.document.get("training_steps", 0)
+        self.live_reported_episodes = -1
+        self.live_policy_score.setValue(0)
+        self.live_policy_score.setFormat("Fall-free episodes: --")
+        self.live_progress_score.setValue(0)
+        self.live_progress_score.setFormat("Directional progress: --")
+        self.live_policy_status.setText(
+            f"Checkpoint {self.live_policy_steps:,} steps · evaluating "
+            f"0 / {evaluation.total_episodes} episodes")
+        self.live_policy_step_timer.start()
+        if self.renderer is not None:
+            self.renderer.close()
+            self.renderer = None
+            self.render_model = None
+        self.render_view()
+
+    def step_live_policy(self):
+        evaluation = self.live_policy_evaluation
+        if evaluation is None or not self.live_policy_preview.isChecked():
+            return
+        try:
+            result = evaluation.advance()
+        except (ValueError, RuntimeError, KeyError, TypeError) as error:
+            self.live_policy_step_timer.stop()
+            self.live_policy_status.setText(f"Policy preview failed: {error}")
+            return
+        if result is not None:
+            score = result["mean_return"]
+            previous = self.live_last_score
+            self.live_last_score = score
+            self.live_best_score = score if self.live_best_score is None else max(
+                self.live_best_score, score)
+            trend = "baseline" if previous is None else f"{score - previous:+.1f} vs previous"
+            self.live_policy_score.setValue(result["fall_free_percent"])
+            self.live_policy_score.setFormat(
+                f"Fall-free episodes: {result['fall_free_percent']}%")
+            tracking = result["tracking_percent"]
+            progress = result.get("progress_percent")
+            if progress is None:
+                self.live_progress_score.setValue(0)
+                self.live_progress_score.setFormat("Directional progress: —")
+                progress_text = "no moving command"
+            else:
+                self.live_progress_score.setValue(progress)
+                self.live_progress_score.setFormat(f"Directional progress: {progress}%")
+                progress_text = (f"{progress}% directional progress "
+                                 f"({result.get('net_progress', 0.):+.2f} m of "
+                                 f"{result.get('expected_progress', 0.):.2f} m expected)")
+            self.live_policy_status.setText(
+                f"Checkpoint {self.live_policy_steps:,} steps · mean return {score:.1f} "
+                f"({trend}; best {self.live_best_score:.1f}) · "
+                f"{result['fall_free_percent']}% fall-free · tracking {tracking}% · "
+                f"{progress_text} · "
+                f"{result['mean_speed']:.2f} m/s vs {result['target_speed']:.2f} m/s commanded "
+                f"across {result['episodes']} episodes")
+            self.show_direction_rows(result.get("per_command", []))
+        elif evaluation.completed_episodes != self.live_reported_episodes:
+            self.live_reported_episodes = evaluation.completed_episodes
+            partial_tracking = round(evaluation.partial_tracking)
+            partial_progress = evaluation.partial_progress
+            if partial_progress is None:
+                self.live_progress_score.setValue(0)
+                self.live_progress_score.setFormat("Directional progress: — (partial)")
+                progress_text = "no moving command"
+            else:
+                self.live_progress_score.setValue(partial_progress)
+                self.live_progress_score.setFormat(
+                    f"Directional progress: {partial_progress}% (partial)")
+                progress_text = f"directional progress {partial_progress}%"
+            suffix = (f" · last score {self.live_last_score:.1f}"
+                      if self.live_last_score is not None else "")
+            self.live_policy_status.setText(
+                f"Checkpoint {self.live_policy_steps:,} steps · evaluating "
+                f"{evaluation.completed_episodes} / {evaluation.total_episodes} episodes"
+                f" · partial mean return {evaluation.partial_return:.1f}"
+                f" · tracking {partial_tracking}% · {progress_text}"
+                f" · {evaluation.partial_speed:.2f} m/s{suffix}")
+            self.show_direction_rows(evaluation.per_command_rows())
+        self.render_view()
 
     def train(self):
         if self.training is not None:
@@ -566,6 +800,8 @@ class MuJoCoTab(QWidget):
         self.training_progress.setFormat("Starting training…")
         self.training_progress.show()
         process = self.training = QProcess(self)
+        self.show_direction_rows([])
+        self.update_direction_table_state()
         environment = QProcessEnvironment.systemEnvironment()
         environment.insert("PYTHONPATH", str(ROOT / "desktop"))
         environment.insert("PYTHONUNBUFFERED", "1")
@@ -643,7 +879,8 @@ class MuJoCoTab(QWidget):
                         f"{record.get('steps_per_second', 0):,.1f} steps/s · "
                         f"{record.get('elapsed_seconds', 0):,.0f}s elapsed · "
                         f"{record.get('lifetime_steps', completed):,} lifetime steps · "
-                        f"Best evaluation return: {record.get('best_return')}")
+                        f"Best selection: {record.get('best_selection')} · "
+                        f"Best return: {record.get('best_return')}")
                 if self.stop_file is not None and self.stop_file.exists():
                     phase = "Stopping / exporting"
                 self.show_training_progress(phase)
@@ -659,6 +896,7 @@ class MuJoCoTab(QWidget):
             self.training.deleteLater()
             self.training = None
             self.stop_file.unlink(missing_ok=True)
+            self.update_direction_table_state()
 
     def training_finished(self, code, _status):
         self.training_output(bytes(self.training.readAllStandardOutput()), final=True)
@@ -669,12 +907,19 @@ class MuJoCoTab(QWidget):
         self.training.deleteLater()
         self.training = None
         self.stop_file.unlink(missing_ok=True)
+        self.update_direction_table_state()
         self.status.setText("Training exported; test the policy in simulation" if code == 0
                             else f"Training exited with code {code}; see log")
 
     def shutdown(self):
         self.stop_motion()
         self.playback.close()
+        self.sweep.stop()
+        self.live_policy_poll_timer.stop()
+        self.live_policy_step_timer.stop()
+        if self.live_policy_evaluation is not None:
+            self.live_policy_evaluation.close()
+            self.live_policy_evaluation = None
         if self.training is not None:
             process = self.training
             self.stop_training()

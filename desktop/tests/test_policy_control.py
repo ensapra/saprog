@@ -96,6 +96,25 @@ class TrainingCoverageTests(unittest.TestCase):
         self.assertTrue(np.any(np.all(probes != 0, axis=1)))
         self.assertTrue(np.all(np.linalg.norm(probes[:, :2] / sampler.limits[:2], axis=1) <= 1.))
 
+    def test_curriculum_is_opt_in_and_evaluation_probes_stay_fixed(self):
+        default = CommandSampler()
+        curriculum = CommandSampler(curriculum=True)
+        self.assertFalse(default.curriculum)
+        self.assertEqual(default.sample_count, 0)
+        self.assertEqual(default.evaluation_commands(), curriculum.evaluation_commands())
+
+    def test_optional_curriculum_warms_up_with_stand_and_cardinal_motion(self):
+        sampler = CommandSampler(curriculum=True)
+        rng = np.random.default_rng(7)
+        early = np.array([sampler.sample(rng) for _ in range(450)])
+        self.assertTrue(np.all(early[:, 1:] == 0.))
+        self.assertTrue(np.any(np.all(early == 0, axis=1)))
+        cardinal = np.array([sampler.sample(rng) for _ in range(1000)])
+        self.assertTrue(np.all(cardinal[:, 2] == 0.))
+        later = np.array([sampler.sample(rng) for _ in range(3000)])
+        self.assertTrue(np.any(later[:, 2] != 0.))
+        self.assertTrue(np.any(np.all(later[:, :2] != 0, axis=1)))
+
     def test_disabled_families_and_selected_bands(self):
         sampler = CommandSampler(("forward_backward", "turning"), ("medium",),
                                  forward_speed=.12, turn_speed=.3)
@@ -114,6 +133,7 @@ class TrainingCoverageTests(unittest.TestCase):
 
         env = WalkingEnv(randomize=False)
         try:
+            self.assertFalse(env.command_sampler.curriculum)
             first, _ = env.reset(seed=17)
             second, _ = env.reset(seed=17)
             np.testing.assert_array_equal(first, second)

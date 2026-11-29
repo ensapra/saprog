@@ -119,10 +119,12 @@ def main(argv=None):
                        motions=args.motions, speed_levels=args.speed_levels,
                        forward_speed=args.forward_speed, side_speed=args.side_speed,
                        turn_speed=args.turn_speed)
+        # Only rollouts warm up through the curriculum; evaluation keeps full coverage.
+        rollout_options = {**options, "curriculum": True}
         env = evaluation_env = None
         try:
             evaluation_env = WalkingEnv(**options)
-            factory = partial(make_environment, options)
+            factory = partial(make_environment, rollout_options)
             env = (DummyVecEnv([factory]) if workers == 1 else
                    RolloutEnvs([factory] * workers, timeout=args.worker_timeout))
             env.seed(args.seed)
@@ -160,6 +162,7 @@ def main(argv=None):
                     "lifetime_steps": agent.num_timesteps, "elapsed_seconds": round(elapsed, 1),
                     "steps_per_second": round(completed/max(elapsed, .001), 1),
                     "device": device, "workers": workers, "best_return": session.state["best_score"],
+                    "best_selection": session.state.get("best_selection_score"),
                 }), flush=True)
 
             class TrainingCallback(BaseCallback):
