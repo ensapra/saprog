@@ -4,7 +4,7 @@
   "provenance": "Assumed symmetric +/-150 degree simulation stops; not measured EEPROM limits or calibrated mechanical clearances.",
   "units": "radians",
   "mechanism": {
-    "knee_solref": "0.01 1",
+    "knee_solref": "0.005 1",
     "x3_worst_case_factor": 1.5
   },
   "servo_bounds": {

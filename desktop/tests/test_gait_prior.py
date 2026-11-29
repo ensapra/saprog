@@ -28,6 +28,14 @@ from simulation.policy import (  # noqa: E402
 
 
 class GaitPriorTests(unittest.TestCase):
+    def test_policy_nominal_is_the_stand_snapshot(self):
+        import json
+        from simulation.engine import NOMINAL
+        from simulation.model import SERVOS
+        root = Path(__file__).resolve().parents[2]
+        stand = json.loads((root / "snapshots/stand.json").read_text(encoding="utf-8"))
+        np.testing.assert_allclose(NOMINAL, [stand["positions"][s] for s in SERVOS])
+
     def test_standstill_has_no_prior(self):
         np.testing.assert_array_equal(gait_prior(math.pi/2, (0., 0., 0.)), np.zeros(12))
 
@@ -39,14 +47,16 @@ class GaitPriorTests(unittest.TestCase):
         stride = np.asarray(GAIT_PRIOR_STRIDE)
         lift = np.asarray(GAIT_PRIOR_LIFT)
         stance = gait_prior_stance().reshape(4, 3)
-        # Every foot shifts forward; only the front legs (FR, FL) are pushed straighter.
+        # Every foot gets the same fore/aft offset; the weaker-held front legs
+        # (FR, FL) are pushed straighter than the back ones, left/right alike.
         for leg, push in enumerate(GAIT_PRIOR_STANCE_PUSH):
             np.testing.assert_allclose(stance[leg],
                                        GAIT_PRIOR_STANCE_OFFSET*stride - push*lift)
-        self.assertGreater(GAIT_PRIOR_STANCE_PUSH[0], 0)
+        front, back = GAIT_PRIOR_STANCE_PUSH[0], GAIT_PRIOR_STANCE_PUSH[1]
+        self.assertGreater(front, back)
+        self.assertGreaterEqual(back, 0)
         self.assertEqual(GAIT_PRIOR_STANCE_PUSH[0], GAIT_PRIOR_STANCE_PUSH[2])
-        self.assertEqual(GAIT_PRIOR_STANCE_PUSH[1], 0)
-        self.assertEqual(GAIT_PRIOR_STANCE_PUSH[3], 0)
+        self.assertEqual(GAIT_PRIOR_STANCE_PUSH[1], GAIT_PRIOR_STANCE_PUSH[3])
         # Sideways (no stride): standing legs hold just the correction, the
         # swing pair at the top of its arc is lifted on top of it.
         sideways = gait_prior(math.pi/2, (0., .05, 0.)).reshape(4, 3)

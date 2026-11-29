@@ -240,7 +240,7 @@ stepping stops. Foot slip uses velocity at
 actual contact points, so rotating a lower-leg mesh about a planted toe does not
 count as sliding. Reported cadence measures diagonal-pair transitions; the
 target clock frequency is logged separately. The clock runs from 0.8 to 1.4 Hz
-to keep stepping compatible with the AX speed-150 target limit.
+to keep stepping compatible with the AX speed-250 target limit.
 
 Training randomizes bounded joint strength, latency/deadband, base mass and
 centre of mass, floor stiffness/friction, initial pose, sensor noise and stale
@@ -392,7 +392,7 @@ not a full terrain, supply, cable or firmware model. The knee links have
 configurable compliance, as described below.
 
 Each action offsets the nominal pose by at most 0.35 radians. The shared action
-adapter limits target changes to the equivalent of AX speed 150 and clips to the
+adapter limits target changes to the equivalent of AX speed 250 and clips to the
 valid bounds. Exported JSON uses schema 3 with a 188/64/64/12 tanh network,
 servo order, bounds, nominal pose, control period and robot/configuration
 fingerprint. Schema 1 exports with 39 inputs are still accepted by the runtime;
@@ -403,7 +403,7 @@ invalidates the policy.
 
 To evaluate and then use the same exported controller:
 
-1. Start simulation, apply **PolicyNominal.json** from the snapshot list, then
+1. Start simulation, apply **stand.json** from the snapshot list, then
    choose the policy JSON in **Walking / RL**, set the desired velocities and
    press **Run policy in simulation**. Reset itself leaves torque off and drops
    the robot. Check falling, tracking, saturation and friction sensitivity.
@@ -417,12 +417,12 @@ To evaluate and then use the same exported controller:
    velocity per action. Actions for motion families omitted
    during training are rejected.
 3. Select **Physical robot** for physical execution. Current EEPROM bounds must
-   be available. Apply the included [Policy nominal pose](../snapshots/PolicyNominal.json)
+   be available. Apply the included [stand pose](../snapshots/stand.json), the policy nominal,
    using a snapshot action, with the robot supported and suitable speed/torque.
    The policy refuses to start more than 0.3 radians away from its nominal pose.
 4. Hold the mapped policy input. The runtime uses measured joint feedback and the
    intersection of trained and live hardware bounds. The Controller torque field
-   applies; policy speed stays at its training contract of 150. Release the input
+   applies; policy speed stays at its training contract of 250. Release the input
    to stop sending targets. Stop motion, changed limits, another publisher, stale
    feedback, failed commands, controller loss, hiding Controller and torque release
    also stop policy output. Existing servo targets remain until another command
@@ -494,8 +494,13 @@ joint coordinates. The default +/-150 degree profile is an assumption, not a
 mechanical-clearance or EEPROM measurement.
 
 The offline profile contains `mechanism.knee_solref`, currently assumed to be
-`0.01 1` seconds/damping ratio. Replace this only with measured PLA/linkage
-deflection data; it is not a measured stiffness. The URDF's `-2.4` or `2.4`
+`0.005 1` seconds/damping ratio. It is a deliberately soft worst case, not a
+measured stiffness: the linkage flexes up to about 4 degrees while walking,
+so a stiffer real knee should only perform better. The earlier `0.01 1` let
+the knee flex about 6 degrees standing and 16 degrees while walking (about
+30 mm at the toe, more than the gait's 25 mm lift), so feet could not leave
+the ground and forward commands drifted backward. Replace it with measured
+PLA/linkage deflection data when available. The URDF's `-2.4` or `2.4`
 mimic multiplier is retained, so foot-link loading and the crank/x3 servo share
 the mechanism kinematics and virtual-work lever effect rather than treating x3 as
 an independent 1:1 hinge.

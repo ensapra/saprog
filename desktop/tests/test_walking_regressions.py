@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from PySide6.QtWidgets import QApplication
 from simulation.environment import (
+    STAND_HEIGHT,
     WalkingEnv,
     contact_states,
     foot_contact_speeds,
@@ -101,7 +102,8 @@ class RewardRegressionTests(unittest.TestCase):
         self.addCleanup(env.close)
         env.reset(options={"command": (0., 0., 0.)})
         self.assertGreater(env.sim.data.ncon, 0)
-        self.assertLess(env.nominal_height, .14)
+        # Settled on the floor at the stand, not the airborne spawn height.
+        self.assertAlmostEqual(env.nominal_height, STAND_HEIGHT, delta=.005)
         initial = env.sim.data.qpos.copy()
         total = 0.
         for _ in range(env.max_steps):

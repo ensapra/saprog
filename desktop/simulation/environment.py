@@ -91,14 +91,29 @@ SURVIVAL_OFFSET = -REWARD_FLOOR
 FALL_PENALTY = 10.
 # What counts as a fall. Tilt is the angle between body-up and world-up, so it
 # covers roll, pitch and a full flip alike. Height is the drop of the base
-# origin below the settled stand measured at reset (~0.121 m on the default
-# model). Near-fall shaping ramps in over the band just before each limit.
-STAND_HEIGHT = .121
+# origin below the settled stand measured at reset (~0.148 m at the stand.json
+# nominal). Near-fall shaping ramps in over the band just before each limit.
+STAND_HEIGHT = .148
 FALL_TILT = .6  # rad, ~34 deg
 NEAR_FALL_TILT = .25  # rad, ~14 deg
-FALL_HEIGHT_DROP = .055  # m below the stand (~0.066 m absolute)
-NEAR_FALL_HEIGHT_DROP = .03  # m below the stand (~0.091 m absolute)
+FALL_HEIGHT_DROP = .055  # m below the stand (~0.093 m absolute)
+NEAR_FALL_HEIGHT_DROP = .03  # m below the stand (~0.118 m absolute)
 STAND_POSE_WEIGHT = 1.
+# Base stability. The quadratic height term and the tilt inside the 0.2-scaled
+# posture term were too small to matter (20 mm of sag cost 0.08 per step, 20 deg
+# of tilt 0.035), so walking policies settled into a crouch with the shins on
+# the floor. These costs apply to every command and are linear so the first
+# millimetres and degrees already count.
+SAG_WEIGHT = 1.
+SAG_SCALE = .04  # m below the stand for the full sag cost (capped there)
+BASE_TILT_WEIGHT = .6  # per rad of body tilt
+KNEE_CONTACT_WEIGHT = .25  # per lower leg resting its knee end on the floor
+# Each lower leg is one convex collision hull running from the knee joint
+# (link origin) to the toe at about y = -0.112 m in the link frame. Contacts
+# near the toe are feet; the rest are the knee end resting on the floor.
+FOOT_TIP_Y = -.08
+# Diagonal-pair switches are counted over this window for cadence and trot scoring.
+ALTERNATION_WINDOW = 2.
 
 
 def ramp(value, low, high):
@@ -131,6 +146,14 @@ def stability_terms(height, nominal_height, tilt, vertical_rate, angular_acceler
                + VERTICAL_RATE_WEIGHT*abs(vertical_rate)
                + ANGULAR_ACCEL_WEIGHT*float(np.linalg.norm(angular_acceleration)))
     return penalty, near_fall
+
+
+def base_stability_cost(height, nominal_height, tilt, knee_count):
+    """Return (cost, sag): linear costs for sinking, tilting and resting on knees."""
+    sag = max(0., float(nominal_height - height))
+    cost = (SAG_WEIGHT*min(1., sag/SAG_SCALE) + BASE_TILT_WEIGHT*float(tilt)
+            + KNEE_CONTACT_WEIGHT*int(knee_count))
+    return cost, sag
 
 
 def foot_geometries(sim):
@@ -254,17 +277,84 @@ def foot_positions(sim, geometries):
                   else np.zeros(3)) for leg, ids in geometries.items()}
 
 
-def contact_states(sim, geometries):
-    """Return feet touching the floor; self collisions are not support."""
-    contact_geoms = set()
+def _is_toe(sim, geom, contact):
+    """Whether a floor contact on a lower-leg hull lies at the toe end."""
+    model = getattr(sim, "model", None)
+    if model is None or not hasattr(model, "geom_bodyid"):
+        return True
+    body = int(model.geom_bodyid[geom])
+    local = (sim.data.xmat[body].reshape(3, 3).T
+             @ (np.asarray(contact.pos, dtype=float) - sim.data.xpos[body]))
+    return float(local[1]) < FOOT_TIP_Y
+
+
+def floor_contacts(sim, geometries):
+    """Yield (leg, geom, contact, at_toe) for every leg/floor contact."""
+    by_geom = {int(geom): leg for leg, ids in geometries.items() for geom in ids}
     contacts = getattr(sim.data, "contact", [])
     for contact in contacts[:getattr(sim.data, "ncon", 0)]:
         if int(contact.geom1) == sim.floor_id:
-            contact_geoms.add(int(contact.geom2))
+            geom = int(contact.geom2)
         elif int(contact.geom2) == sim.floor_id:
-            contact_geoms.add(int(contact.geom1))
-    return {leg: bool(contact_geoms.intersection(ids.tolist()))
-            for leg, ids in geometries.items()}
+            geom = int(contact.geom1)
+        else:
+            continue
+        if geom in by_geom:
+            yield by_geom[geom], geom, contact, _is_toe(sim, geom, contact)
+
+
+def contact_states(sim, geometries):
+    """Return legs touching the floor anywhere; self collisions are not support.
+
+    A leg resting its knee end is grounded, not swinging, so it can never pass
+    for the lifted half of a trot; knee_contacts() reports and costs it apart.
+    """
+    touching = {leg: False for leg in geometries}
+    for leg, _geom, _contact, _at_toe in floor_contacts(sim, geometries):
+        touching[leg] = True
+    return touching
+
+
+def knee_contacts(sim, geometries):
+    """Return lower legs resting their knee end, not the toe, on the floor."""
+    resting = {leg: False for leg in geometries}
+    for leg, _geom, _contact, at_toe in floor_contacts(sim, geometries):
+        resting[leg] = resting[leg] or not at_toe
+    return resting
+
+
+class DiagonalAlternations:
+    """Count switches between clean diagonal supports over a sliding window.
+
+    A trot passes through samples with three or four feet down between the
+    two diagonal stances, so the last clean pair is remembered across them
+    and forgotten only once it is older than the window.
+    """
+
+    def __init__(self, window=ALTERNATION_WINDOW):
+        self.window = window
+        self.times = deque()
+        self.last_pair = None
+        self.last_time = None
+
+    def clear(self):
+        self.times.clear()
+        self.last_pair = self.last_time = None
+
+    def update(self, contacts, now):
+        legs = tuple(contacts)
+        pair = next((index for index, diagonal in enumerate(DIAGONAL_PAIRS)
+                     if all(contacts.get(leg, False) for leg in diagonal)
+                     and all(not contacts[leg] for leg in legs if leg not in diagonal)), None)
+        if pair is not None:
+            if self.last_pair is not None and self.last_pair != pair:
+                self.times.append(now)
+            self.last_pair, self.last_time = pair, now
+        while self.times and self.times[0] <= now-self.window:
+            self.times.popleft()
+        if self.last_time is not None and self.last_time <= now-self.window:
+            self.last_pair = self.last_time = None
+        return len(self.times)
 
 
 def foot_contact_speeds(sim, geometries):
@@ -274,22 +364,13 @@ def foot_contact_speeds(sim, geometries):
     centroid displacement would incorrectly penalize that normal stance motion.
     """
     speeds = {leg: [] for leg in geometries}
-    by_geom = {int(geom): leg for leg, ids in geometries.items() for geom in ids}
-    for contact in sim.data.contact[:sim.data.ncon]:
-        if contact.geom1 == sim.floor_id:
-            geom = int(contact.geom2)
-        elif contact.geom2 == sim.floor_id:
-            geom = int(contact.geom1)
-        else:
-            continue
-        if geom not in by_geom:
-            continue
+    for leg, geom, contact, _at_toe in floor_contacts(sim, geometries):
         velocity = np.zeros(6)
         sim.mj.mj_objectVelocity(sim.model, sim.data, sim.mj.mjtObj.mjOBJ_GEOM,
                                  geom, velocity, 0)
         point_velocity = velocity[3:] + np.cross(
             velocity[:3], contact.pos-sim.data.geom_xpos[geom])
-        speeds[by_geom[geom]].append(float(np.linalg.norm(point_velocity[:2])))
+        speeds[leg].append(float(np.linalg.norm(point_velocity[:2])))
     return {leg: float(np.mean(values)) for leg, values in speeds.items() if values}
 
 
@@ -422,9 +503,8 @@ class WalkingEnv(gym.Env):
         self.previous_angular_rate = self.sim.data.qvel[3:5].copy()
         self.contact_counts = {leg: 0 for leg in LEGS}
         self.contact_window = deque(maxlen=max(1, round(2./PERIOD)))
-        self.last_diagonal = None
         self.alternations = 0
-        self.alternation_times = deque()
+        self.diagonal_switches = DiagonalAlternations()
         self.previous_foot_positions = self._foot_positions()
         self.previous_q = self.sim.positions.copy()
         self.observed_positions = self.previous_q + self.np_random.normal(
@@ -454,19 +534,7 @@ class WalkingEnv(gym.Env):
         self.contact_window.append(contacts)
         self.contact_counts = {leg: sum(sample[leg] for sample in self.contact_window)
                                for leg in LEGS}
-        active_pair = next((i for i, pair in enumerate(DIAGONAL_PAIRS)
-                            if all(contacts[leg] for leg in pair)
-                            and all(not contacts[leg] for leg in LEGS if leg not in pair)), None)
-        if active_pair is not None:
-            if self.last_diagonal is not None and self.last_diagonal != active_pair:
-                self.alternation_times.append((self.steps+1)*PERIOD)
-            self.last_diagonal = active_pair
-        now = (self.steps+1)*PERIOD
-        while self.alternation_times and self.alternation_times[0] <= now-2.:
-            self.alternation_times.popleft()
-        self.alternations = len(self.alternation_times)
-        if not self.alternation_times:
-            self.last_diagonal = active_pair
+        self.alternations = self.diagonal_switches.update(contacts, (self.steps+1)*PERIOD)
         score, penalty, details = gait_pattern_terms(
             contacts, positions, self.previous_foot_positions, len(self.contact_window), target_speed,
             contact_counts=self.contact_counts, phase=self.gait_phase,
@@ -602,9 +670,13 @@ class WalkingEnv(gym.Env):
                       + BODY_RATE_WEIGHT*min(4., body_rate))
         if not moving:
             smoothness *= STANDSTILL_SMOOTHNESS_FACTOR
+        knees = knee_contacts(self.sim, self.foot_geoms)
+        base_cost, sag = base_stability_cost(
+            metrics["height"], self.nominal_height, metrics["tilt"], sum(knees.values()))
         costs = (.02*float(np.mean(np.square(np.clip(action, -1, 1)))) + smoothness
                  + min(.2, slip_penalty) + min(.2, stand_penalty)
-                 + min(STABILITY_CAP, STABILITY_WEIGHT*stability_penalty))
+                 + min(STABILITY_CAP, STABILITY_WEIGHT*stability_penalty)
+                 + base_cost)
         reward = float(np.clip(ALIVE_REWARD + task + .2*posture - costs,
                                REWARD_FLOOR, REWARD_CEILING))
         if fallen:
@@ -655,6 +727,8 @@ class WalkingEnv(gym.Env):
             "yaw_velocity_error": float(abs(yaw_speed-self.command[2])),
             "standstill_drift": drift,
             "near_fall": near_fall, "gait_score": gait_score,
+            "base_sag": sag, "knee_contacts": int(sum(knees.values())),
+            "base_stability_cost": base_cost,
             "gait_percent": round(100*gait_details["diagonal_coherence"]),
             "cadence_hz": gait_details["measured_cadence_hz"],
             "target_cadence_hz": cadence, "gait_phase": self.gait_phase,
@@ -698,8 +772,7 @@ class WalkingEnv(gym.Env):
         self.progress_window.clear()
         self.segment_progress = self.segment_expected = 0.
         self.contact_window.clear()
-        self.alternation_times.clear()
-        self.last_diagonal = None
+        self.diagonal_switches.clear()
         # Update the current frame, preserving the preceding history samples.
         if refresh_observation:
             if self.policy_version >= 3:

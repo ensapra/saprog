@@ -6,7 +6,7 @@ import numpy as np
 from PySide6.QtCore import QObject, Signal
 
 from .environment import (
-    DIAGONAL_PAIRS,
+    DiagonalAlternations,
     contact_states,
     foot_contact_speeds,
     foot_geometries,
@@ -99,9 +99,8 @@ class PolicySweep(QObject):
         self.gait_steps = 0
         self.contact_window = deque(maxlen=40)
         self.gait_phase = 0.
-        self.last_diagonal = None
         self.alternations = 0
-        self.alternation_times = deque()
+        self.diagonal_switches = DiagonalAlternations()
         velocity = np.asarray(engine.data.qvel, dtype=float)
         self.previous_angular_rate = velocity[3:5].copy() if velocity.size >= 5 else np.zeros(2)
         self.stats = {"returns": [0.], "falls": 0, "episodes": 1, "steps": 0,
@@ -153,19 +152,7 @@ class PolicySweep(QObject):
                 self.contact_window.append(contacts)
                 self.gait_counts = {leg: sum(sample[leg] for sample in self.contact_window)
                                     for leg in contacts}
-                active_pair = next((i for i, pair in enumerate(DIAGONAL_PAIRS)
-                                    if all(contacts[leg] for leg in pair)
-                                    and all(not contacts[leg] for leg in contacts if leg not in pair)),
-                                   None)
-                if active_pair is not None:
-                    if self.last_diagonal is not None and self.last_diagonal != active_pair:
-                        self.alternation_times.append(now)
-                    self.last_diagonal = active_pair
-                while self.alternation_times and self.alternation_times[0] <= now-2.:
-                    self.alternation_times.popleft()
-                self.alternations = len(self.alternation_times)
-                if not self.alternation_times:
-                    self.last_diagonal = active_pair
+                self.alternations = self.diagonal_switches.update(contacts, now)
                 _score, _penalty, details = gait_pattern_terms(
                     contacts, positions, self.gait_positions, len(self.contact_window),
                     max(target_speed, .1*abs(self.command[2])), dt,

@@ -12,7 +12,12 @@ from .training import MAX_TRAINING_SPEEDS
 
 PERIOD = .05  # Match the physical bus's configured 20 Hz full-servo feedback.
 ACTION_SCALE = .35
-POLICY_SPEED = 150
+# Moving Speed register for every policy command (~2.9 rad/s, 28% of the
+# AX-18A no-load speed); it is also the per-step target slew limit. At the
+# stand.json nominal a straight 25 mm lift needs more x2 travel than 150
+# allowed; at 250 the trot prior uses ~71% of the slew, leaving the rest for
+# the policy. Torque is already commanded at the full 1023 register.
+POLICY_SPEED = 250
 # A phase clock gives the memoryless policy a gait rhythm. Cadence rises gently
 # with the requested translation/turn so slow steps do not become shuffles.
 GAIT_BASE_HZ = .8
@@ -21,35 +26,40 @@ GAIT_YAW_GAIN = .3
 GAIT_MIN_HZ = .8
 GAIT_MAX_HZ = 1.4
 # Open-loop trot prior: the policy learns residuals around a stepping-in-place
-# trot instead of discovering foot lift from scratch. Per-leg (x1, x2, x3)
-# offsets at full lift, measured from the model's kinematics: about 25 mm of
-# vertical foot travel with no fore/aft motion, identical for all four legs.
-GAIT_PRIOR_LIFT = (0., .14, .17)
-# Per-leg (x1, x2, x3) offsets per metre of fore/aft foot travel with no lift,
-# from the inverse of the same measured leg Jacobian. Positive moves the foot
-# toward the robot's front (+x, where the front legs are).
-GAIT_PRIOR_STRIDE = (0., -7.3, 3.65)
-# Foot travel either side of the hip; larger strides exceed the servo slew
-# limit when combined with the lift at the fastest cadence.
-GAIT_PRIOR_MAX_STRIDE = .025
+# trot instead of discovering foot lift from scratch. Both vectors come from
+# the toe's Jacobian in the base frame at the NOMINAL stand (toe = the lower-leg
+# point that touches the floor, link frame (-0.028, -0.111, 0)), mimic linkage
+# included, identical for all four legs.
+# Per-leg (x1, x2, x3) offsets at full lift: 25 mm straight up (checked at
+# full size: 29 mm up, 3 mm fore/aft).
+GAIT_PRIOR_LIFT = (0., .288, .187)
+# Per-leg (x1, x2, x3) offsets per metre of fore/aft toe travel with no lift.
+# Positive moves the foot toward the robot's front (+x, where the front legs are).
+GAIT_PRIOR_STRIDE = (0., -2.09, 2.34)
+# Toe travel either side of the hip. Turning in place strides near this limit
+# every step: at 20-25 mm the taller stand tipped over while turning (up to
+# 4/6 falls), at 15 mm it never fell in any direction. The policy adds stride
+# on top for faster walking.
+GAIT_PRIOR_MAX_STRIDE = .015
 # Lateral distance from the body centre to the feet, used to turn by striding
 # the left and right sides at different speeds.
 GAIT_PRIOR_HALF_WIDTH = .108
 # Constant stance correction applied to every leg while moving (never at
 # standstill, whose reward scores the pose against the initial stand).
-# The front x3 servos run at reduced torque and lag their targets under load,
-# so the open-loop trot pitched nose-down and, as the lift folded the knees
-# faster than they could re-extend, sank about 40 mm onto the shins.
-# - Fore/aft foot offset (m, +x toward the front): +12.5 mm stops the nose-down
-#   falls (+20 mm starts tipping forward walking over).
-# - Leg-extension push as a multiple of -GAIT_PRIOR_LIFT, per leg in SERVOS
-#   order: pushing the front legs straighter halves the sag (~15-20 mm) with
-#   no falls; pushing the back legs too tips the body forward onto the weak
-#   front. Kept constant: a push that fades during swing roughly doubles the
-#   per-step joint change and exceeds the servo slew limit.
-GAIT_PRIOR_STANCE_OFFSET = .0125
-GAIT_PRIOR_STANCE_PUSH = (1.2, 0., 1.2, 0.)
-GAIT_PRIOR_VERSION = 4
+# The x3 servos run at reduced torque and lag their targets under load, so
+# each swing folds the knees faster than they re-extend and the body sinks;
+# the front legs, carrying more weight, sink most.
+# - Fore/aft toe offset (m, +x toward the front). Zero at this nominal: forward
+#   offsets of 10-20 mm let the body sag 15-30 mm and cost forward progress.
+# - Leg-extension push as a multiple of -GAIT_PRIOR_LIFT (25 mm of toe travel
+#   down), per leg in SERVOS order. Front 1.0 / back 0.5 held the stance about
+#   15 mm above the settled stand with no knee contacts, no falls and <=13 deg
+#   tilt in zero-action rollouts; a lighter back push let the back sink, a
+#   heavier front push tipped onto the nose. Kept constant: a push that fades
+#   during swing multiplies the per-step joint change past the slew limit.
+GAIT_PRIOR_STANCE_OFFSET = 0.
+GAIT_PRIOR_STANCE_PUSH = (1., .5, 1., .5)
+GAIT_PRIOR_VERSION = 5
 # Leg order follows SERVOS: front_right, back_right, front_left, back_left.
 # The front_right/back_left pair stands while sin(phase) >= 0.
 _GAIT_PRIOR_PAIR = np.array([1., -1., -1., 1.])

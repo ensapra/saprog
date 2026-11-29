@@ -21,7 +21,14 @@ from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 from ros_manager import RosDataManager  # noqa: E402
 from simulation.engine import Simulation  # noqa: E402
-from simulation.model import LEGS, ROOT, SERVOS, URDF, configuration_signature  # noqa: E402
+from simulation.model import (  # noqa: E402
+    LEGS,
+    ROOT,
+    SERVOS,
+    URDF,
+    bounds_profile,
+    configuration_signature,
+)
 from simulation.policy import (  # noqa: E402
     ACTION_SCALE,
     PERIOD,
@@ -108,7 +115,9 @@ class PhysicsTests(unittest.TestCase):
 
     def test_motor_tracking_torque_release_and_coupling_under_load(self):
         sim = self.sim
-        np.testing.assert_allclose(sim.model.eq_solref[:, 0], .01, atol=1e-12)
+        # The knee linkage stiffness comes from the profile's worst-case knee_solref.
+        time_constant = float(bounds_profile()["mechanism"]["knee_solref"].split()[0])
+        np.testing.assert_allclose(sim.model.eq_solref[:, 0], time_constant, atol=1e-12)
         sim.command(["servo_11", "servo_13"], [.2, .7], 100, 1023)
         sim.step(round(1/sim.model.opt.timestep))
         self.assertLess(abs(sim.positions[0]-.2), .025)

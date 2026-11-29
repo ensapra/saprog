@@ -9,7 +9,9 @@ from robot_calibration import model_calibration
 from .actuator import MAX_REGISTER, NO_LOAD_SPEED, SPEED_UNIT, torque_capacity
 from .model import JOINTS, SERVOS, URDF, bounds_profile, build_model, configuration_signature
 
-NOMINAL = np.array([0. if s.endswith("1") else .55 for s in SERVOS])
+# Policy nominal stand: snapshots/stand.json, per leg (x1, x2, x3) = (0, 0.5, 0.4).
+# More upright than the earlier (0, 0.55, 0.55) crouch and steadier on the robot.
+NOMINAL = np.array([{"1": 0., "2": .5, "3": .4}[s[-1]] for s in SERVOS])
 POLICY_SPAWN_HEIGHT = .16
 
 
