@@ -35,7 +35,16 @@ GAIT_PRIOR_MAX_STRIDE = .025
 # Lateral distance from the body centre to the feet, used to turn by striding
 # the left and right sides at different speeds.
 GAIT_PRIOR_HALF_WIDTH = .108
-GAIT_PRIOR_VERSION = 2
+# Constant fore/aft foot offset (m, +x toward the front) applied to all legs
+# while moving. Without it the front x3 servos (reduced torque) saturate and
+# lag their targets, so the nose collapses forward, worst when walking
+# backward. Moving the feet slightly forward puts support under the centre of
+# mass: a zero-action sweep found +10..15 mm removes the falls in both
+# directions, while +20 mm starts tipping forward walking over. It costs some
+# open-loop swing clearance; raising the lift to compensate exceeded the servo
+# slew limit on ~40% of steps, so the policy is left to add clearance itself.
+GAIT_PRIOR_STANCE_OFFSET = .0125
+GAIT_PRIOR_VERSION = 3
 # Leg order follows SERVOS: front_right, back_right, front_left, back_left.
 # The front_right/back_left pair stands while sin(phase) >= 0.
 _GAIT_PRIOR_PAIR = np.array([1., -1., -1., 1.])
@@ -182,13 +191,14 @@ def gait_prior(phase, command):
     stride = np.clip(leg_speed/(2*frequency), -GAIT_PRIOR_MAX_STRIDE, GAIT_PRIOR_MAX_STRIDE)
     reach = stride*_GAIT_PRIOR_PAIR*np.cos(phase)
     return (np.kron(lift, np.asarray(GAIT_PRIOR_LIFT))
-            + np.kron(reach, np.asarray(GAIT_PRIOR_STRIDE)))
+            + np.kron(reach + GAIT_PRIOR_STANCE_OFFSET, np.asarray(GAIT_PRIOR_STRIDE)))
 
 
 def gait_prior_contract():
     return {"version": GAIT_PRIOR_VERSION, "lift": list(GAIT_PRIOR_LIFT),
             "stride": list(GAIT_PRIOR_STRIDE), "max_stride": GAIT_PRIOR_MAX_STRIDE,
-            "half_width": GAIT_PRIOR_HALF_WIDTH}
+            "half_width": GAIT_PRIOR_HALF_WIDTH,
+            "stance_offset": GAIT_PRIOR_STANCE_OFFSET}
 
 
 def action_targets(action, previous_target, bounds, nominal=NOMINAL, speed=POLICY_SPEED,

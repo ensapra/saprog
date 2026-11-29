@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from simulation.environment import WalkingEnv  # noqa: E402
 from simulation.policy import (  # noqa: E402
     GAIT_PRIOR_LIFT,
+    GAIT_PRIOR_STANCE_OFFSET,
     GAIT_PRIOR_STRIDE,
     PERIOD,
     action_targets,
@@ -25,25 +26,48 @@ class GaitPriorTests(unittest.TestCase):
     def test_standstill_has_no_prior(self):
         np.testing.assert_array_equal(gait_prior(math.pi/2, (0., 0., 0.)), np.zeros(12))
 
+    def test_stance_offset_shifts_feet_forward_only_while_moving(self):
+        # Standstill reward scores the pose against the initial stand, so the
+        # offset must not leak into a zero command.
+        for phase in (0., 1., math.pi):
+            np.testing.assert_array_equal(gait_prior(phase, (0., 0., 0.)), np.zeros(12))
+        stride = np.asarray(GAIT_PRIOR_STRIDE)
+        offset = GAIT_PRIOR_STANCE_OFFSET*stride
+        # Phase 0: both pairs between swings, so every foot carries the full
+        # forward offset on top of a direction-mirrored stride.
+        forward = gait_prior(0., (.1, 0., 0.)).reshape(4, 3) - offset
+        backward = gait_prior(0., (-.1, 0., 0.)).reshape(4, 3) - offset
+        np.testing.assert_allclose(forward, -backward)
+        # Sideways (no stride): every foot is shifted forward by the offset,
+        # the swing pair at the top of its arc additionally lifted.
+        sideways = gait_prior(math.pi/2, (0., .05, 0.)).reshape(4, 3)
+        np.testing.assert_allclose(sideways[[0, 3]], [offset]*2)
+        np.testing.assert_allclose(sideways[[1, 2]], [np.asarray(GAIT_PRIOR_LIFT) + offset]*2)
+        self.assertEqual(gait_prior_contract()["stance_offset"], GAIT_PRIOR_STANCE_OFFSET)
+
     def test_diagonal_pairs_swing_in_antiphase(self):
         # sin(phase) > 0: front_right/back_left stand, back_right/front_left swing.
         # A pure sideways command lifts without any fore/aft stride.
-        lifted = gait_prior(math.pi/2, (0., .05, 0.)).reshape(4, 3)
+        # Every leg also carries the constant stance offset while moving.
+        offset = GAIT_PRIOR_STANCE_OFFSET*np.asarray(GAIT_PRIOR_STRIDE)
+        lifted = gait_prior(math.pi/2, (0., .05, 0.)).reshape(4, 3) - offset
         np.testing.assert_allclose(lifted[[1, 2]], [GAIT_PRIOR_LIFT]*2)
-        np.testing.assert_array_equal(lifted[[0, 3]], np.zeros((2, 3)))
-        swapped = gait_prior(3*math.pi/2, (0., .05, 0.)).reshape(4, 3)
+        np.testing.assert_allclose(lifted[[0, 3]], np.zeros((2, 3)), atol=1e-12)
+        swapped = gait_prior(3*math.pi/2, (0., .05, 0.)).reshape(4, 3) - offset
         np.testing.assert_allclose(swapped[[0, 3]], [GAIT_PRIOR_LIFT]*2)
-        np.testing.assert_array_equal(swapped[[1, 2]], np.zeros((2, 3)))
+        np.testing.assert_allclose(swapped[[1, 2]], np.zeros((2, 3)), atol=1e-12)
 
     def test_stride_follows_commanded_direction_and_turn(self):
         stride = np.asarray(GAIT_PRIOR_STRIDE)
+        offset = GAIT_PRIOR_STANCE_OFFSET*stride
         # phase 0: front_right/back_left mid-stance with feet forward for +x.
-        forward = gait_prior(0., (.1, 0., 0.)).reshape(4, 3)
-        backward = gait_prior(0., (-.1, 0., 0.)).reshape(4, 3)
+        # The constant stance offset is direction-independent; the rest mirrors.
+        forward = gait_prior(0., (.1, 0., 0.)).reshape(4, 3) - offset
+        backward = gait_prior(0., (-.1, 0., 0.)).reshape(4, 3) - offset
         np.testing.assert_allclose(forward, -backward)
         self.assertGreater(forward[0] @ stride, 0)  # FR foot ahead, pushes body forward
         self.assertLess(forward[1] @ stride, 0)  # BR (other pair) foot behind
-        turn = gait_prior(0., (0., 0., .4)).reshape(4, 3)
+        turn = gait_prior(0., (0., 0., .4)).reshape(4, 3) - offset
         # Counter-clockwise: right feet stride forward, left feet backward.
         self.assertGreater(turn[0] @ stride, 0)
         self.assertLess(turn[3] @ stride, 0)
@@ -81,7 +105,10 @@ class GaitPriorTests(unittest.TestCase):
             _, _, terminated, _, info = env.step(np.zeros(12))
             self.assertFalse(terminated)
             lifted.append(info["support_contacts"] < 4)
-        self.assertGreater(np.mean(lifted), .3)
+        # The forward stance offset trades open-loop swing clearance (~0.15
+        # here, 0.33 without it) for not collapsing nose-down; the policy is
+        # expected to add clearance. This only checks that the prior still steps.
+        self.assertGreater(np.mean(lifted), .1)
 
 
 class StandstillTrapTests(unittest.TestCase):
