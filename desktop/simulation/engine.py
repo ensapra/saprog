@@ -1,6 +1,7 @@
 """Deterministic fixed-step AX-style actuation, shared by desktop and Gym."""
 
 import xml.etree.ElementTree as ET
+from collections import deque
 
 import numpy as np
 from robot_calibration import model_calibration
@@ -23,6 +24,11 @@ class Simulation:
         self.model = build_model(urdf=urdf, profile=self.profile, supported=supported,
                                  timestep=timestep, height=height)
         self.data = mujoco.MjData(self.model)
+        self.base_id = self.model.body("base").id
+        self.floor_id = self.model.geom("floor").id
+        self.default_body_mass = self.model.body_mass.copy()
+        self.default_body_ipos = self.model.body_ipos.copy()
+        self.default_solref = self.model.geom_solref.copy()
         self.qadr = np.array([self.model.joint(j).qposadr[0] for j in JOINTS])
         self.vadr = np.array([self.model.joint(j).dofadr[0] for j in JOINTS])
         self.aids = np.array([self.model.actuator(s).id for s in SERVOS])
@@ -41,6 +47,10 @@ class Simulation:
                                     if servo.endswith(("13", "23", "33", "43"))])
         self.kp = 12.
         self.kd = .12
+        self.latency_steps = 0
+        self.strength_factors = np.ones(12)
+        self.deadband = 0.
+        self._target_queue = deque()
         self.reset()
 
     @property
@@ -52,6 +62,14 @@ class Simulation:
         return self.data.qvel[self.vadr] / self.gains
 
     def reset(self):
+        self.model.body_mass[:] = self.default_body_mass
+        self.model.body_ipos[:] = self.default_body_ipos
+        self.model.geom_solref[:] = self.default_solref
+        self.mj.mj_setConst(self.model, self.data)
+        self.latency_steps = 0
+        self.strength_factors = np.ones(12)
+        self.deadband = 0.
+        self._target_queue.clear()
         self.mj.mj_resetData(self.model, self.data)
         self.data.qpos[self.qadr] = self.initial * self.gains + self.offsets
         for follower, driver, multiplier, offset in self.mimics:
@@ -63,6 +81,31 @@ class Simulation:
         self.torque = np.ones(12)
         self.enabled = np.ones(12, dtype=bool)
         self.saturation = np.zeros(12, dtype=bool)
+        self.mj.mj_forward(self.model, self.data)
+
+    def randomize_dynamics(self, rng):
+        """Apply bounded actuator, contact, mass and feedback imperfections."""
+        self.latency_steps = int(rng.integers(0, 2))
+        self.strength_factors = rng.uniform(.9, 1.1, 12)
+        self.deadband = rng.uniform(0., .008)
+        self.model.body_mass[self.base_id] = (self.default_body_mass[self.base_id]
+                                              * rng.uniform(.95, 1.05))
+        self.model.body_ipos[self.base_id, :2] = (self.default_body_ipos[self.base_id, :2]
+                                                  + rng.normal(0., .004, 2))
+        self.model.geom_solref[self.floor_id, 0] = (self.default_solref[self.floor_id, 0]
+                                                    * rng.uniform(.7, 1.4))
+        self.mj.mj_setConst(self.model, self.data)
+        self.mj.mj_forward(self.model, self.data)
+
+    def apply_pose_offset(self, offset):
+        """Offset the reset pose slightly without moving the servo targets."""
+        pose = np.clip(self.initial + np.asarray(offset, dtype=float),
+                       self.bounds[:, 0], self.bounds[:, 1])
+        self.data.qpos[self.qadr] = pose * self.gains + self.offsets
+        for follower, driver, multiplier, joint_offset in self.mimics:
+            self.data.qpos[self.model.joint(follower).qposadr[0]] = (
+                multiplier * self.data.qpos[self.model.joint(driver).qposadr[0]]
+                + joint_offset)
         self.mj.mj_forward(self.model, self.data)
 
     def command(self, joints, positions, speed, torque):
@@ -78,7 +121,13 @@ class Simulation:
         for index in indices:
             if not self.enabled[index]:
                 self.reference[index] = self.positions[index]
-        self.targets[indices] = np.clip(values, self.bounds[indices, 0], self.bounds[indices, 1])
+        clipped = np.clip(values, self.bounds[indices, 0], self.bounds[indices, 1])
+        if self.latency_steps:
+            self._target_queue.append(clipped.copy())
+            if len(self._target_queue) > self.latency_steps:
+                self.targets[indices] = self._target_queue.popleft()
+        else:
+            self.targets[indices] = clipped
         self.speeds[indices] = np.minimum(speeds * SPEED_UNIT, NO_LOAD_SPEED)
         self.torque[indices] = torque / MAX_REGISTER
         self.enabled[indices] = True
@@ -88,8 +137,10 @@ class Simulation:
             q, v = self.positions, self.velocities
             step = self.speeds * self.model.opt.timestep
             self.reference += np.clip(self.targets - self.reference, -step, step)
-            requested = self.kp * (self.reference - q) - self.kd * v
-            strengths = np.full(12, self.strength)
+            error = self.reference - q
+            error[abs(error) < self.deadband] = 0.
+            requested = self.kp * error - self.kd * v
+            strengths = self.strength * self.strength_factors
             strengths[self.x3_indices] /= self.x3_worst_case_factor
             cap = torque_capacity(requested, v, self.torque, strengths)
             force = np.clip(requested, -cap, cap) * self.enabled

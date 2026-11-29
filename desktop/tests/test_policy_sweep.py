@@ -24,9 +24,17 @@ class Clock:
 
 
 def engine_fixture():
+    legs = ("front_right", "back_right", "front_left", "back_left")
+    names = [f"{leg}_leg_link_collision_{index}" for index, leg in enumerate(legs)]
+    names.append("floor")
     body = SimpleNamespace(xpos=np.zeros(3), xmat=np.eye(3).ravel())
-    data = SimpleNamespace(body=lambda name: body, qvel=np.zeros(6))
-    engine = SimpleNamespace(data=data, reset=Mock(),
+    data = SimpleNamespace(
+        body=lambda name: body, qvel=np.zeros(6),
+        geom_xpos=np.tile(np.array([0., 0., .1]), (len(names), 1)),
+        ncon=2, contact=[SimpleNamespace(geom1=0, geom2=len(names)-1)]*2)
+    model = SimpleNamespace(ngeom=len(names),
+                            geom=lambda index: SimpleNamespace(name=names[index]))
+    engine = SimpleNamespace(data=data, model=model, reset=Mock(),
                              metrics=Mock(return_value={"height": .16, "tilt": 0.}))
     return engine, body
 
@@ -87,6 +95,28 @@ class SweepTests(unittest.TestCase):
             self.assertAlmostEqual(sweep.rows[1]["net_progress"], .05 * .05)
             self.assertFalse(sweep.active)
             runner.stop.assert_called()
+
+    def test_manual_sweep_reports_diagonal_gait_and_cadence(self):
+        manager, engine, body = self.manager_fixture()
+        positions = {leg: np.array([0., 0., .1]) for leg in
+                     ("front_right", "back_right", "front_left", "back_left")}
+        contacts = {"front_right": True, "back_left": True,
+                    "front_left": False, "back_right": False}
+        with patch("simulation.policy_sweep.PolicyRunner") as runner_cls, \
+                patch("simulation.policy_sweep.Policy") as policy_cls, \
+                patch("simulation.policy_sweep.foot_positions", return_value=positions), \
+                patch("simulation.policy_sweep.contact_states", return_value=contacts):
+            policy_cls.return_value.document = {"training_commands": [[.1, 0., 0.]]}
+            runner_cls.return_value.pending = "command-1"
+            sweep = PolicySweep(manager)
+            sweep.start("simulation-sweep", "policy.json", seconds=.05)
+            body.xpos[:] += np.asarray((.1, 0., 0.)) * .05
+            sweep._published("command-1", 0)
+            row = sweep.rows[0]
+            self.assertEqual(row["gait_percent"], 100)
+            self.assertAlmostEqual(row["foot_slip"], 0.)
+            self.assertAlmostEqual(row["cadence_hz"], 2.1)
+            self.assertAlmostEqual(row["body_oscillation"], 0.)
 
     def test_wrong_direction_movement_reports_negative_progress(self):
         manager, _engine, body = self.manager_fixture()

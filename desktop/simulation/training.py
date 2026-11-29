@@ -6,8 +6,9 @@ from pathlib import Path
 MOTION_GROUPS = ("forward_backward", "side_to_side", "turning")
 SPEED_LEVELS = ("slow", "medium", "fast")
 SPEED_FACTORS = {"slow": 1 / 3, "medium": 2 / 3, "fast": 1.}
-# Internal sample counts for the optional curriculum. Evaluation is unaffected.
-CURRICULUM_STAGES = (500, 1500, 4000)
+# Internal sample counts for the optional curriculum: stand/cardinal, in-place
+# diagonal gait, translation, slow turns, then full coverage. Evaluation is unaffected.
+CURRICULUM_STAGES = (400, 1200, 2500, 5000)
 DEFAULT_TRAINING_SPEEDS = (.1, .05, .4)
 MAX_TRAINING_SPEEDS = (.2, .05, .4)
 
@@ -113,15 +114,23 @@ class CommandSampler:
             value = self.limits[axis]*radius*rng.choice((-1, 1))
             return (value, 0., 0.) if axis == 0 else (0., value, 0.)
         if count < CURRICULUM_STAGES[1]:
+            # Small nonzero commands teach the diagonal gait without large travel.
+            if rng.random() < .15 or not any(self.limits[:2]):
+                return (0., 0., 0.)
+            axis = 0 if self.limits[0] else 1
+            value = self.limits[axis]*rng.uniform(.05, .2)*rng.choice((-1, 1))
+            return (value, 0., 0.) if axis == 0 else (0., value, 0.)
+        if count < CURRICULUM_STAGES[2]:
             if rng.random() < .15 or not any(self.limits[:2]):
                 return (0., 0., 0.)
             x, y = self._translation(rng, ("slow", "medium"))
             return (x, y, 0.)
-        if count < CURRICULUM_STAGES[2]:
+        if count < CURRICULUM_STAGES[3]:
             if rng.random() < .1:
                 return (0., 0., 0.)
             if self.limits[2] and rng.random() < .25:
-                return (0., 0., self.limits[2]*self.factor(rng)*rng.choice((-1, 1)))
+                return (0., 0., self.limits[2]*self.factor(
+                    rng, ("slow", "medium"))*rng.choice((-1, 1)))
             return self._full_sample(rng, ("slow", "medium"))
         return self._full_sample(rng)
 

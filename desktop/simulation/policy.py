@@ -12,6 +12,13 @@ from .training import MAX_TRAINING_SPEEDS
 PERIOD = .05  # Match the physical bus's configured 20 Hz full-servo feedback.
 ACTION_SCALE = .35
 POLICY_SPEED = 150
+# A phase clock gives the memoryless policy a gait rhythm. Cadence rises gently
+# with the requested translation/turn so slow steps do not become shuffles.
+GAIT_BASE_HZ = 1.5
+GAIT_SPEED_GAIN = 6.
+GAIT_YAW_GAIN = 1.5
+GAIT_MIN_HZ = 1.2
+GAIT_MAX_HZ = 3.5
 POLICY_COMMANDS = {
     "policy_forward": (.1, 0., 0.), "policy_backward": (-.1, 0., 0.),
     "policy_left": (0., .05, 0.), "policy_right": (0., -.05, 0.),
@@ -19,7 +26,25 @@ POLICY_COMMANDS = {
 }
 
 
-def observation(positions, previous_positions, previous_action, command, dt=PERIOD):
+def gait_frequency(command):
+    """Return the commanded gait cadence in cycles per second."""
+    command = np.asarray(command, dtype=float)
+    if command.shape != (3,) or not np.isfinite(command).all():
+        raise ValueError("Gait cadence requires a finite velocity command")
+    speed = float(np.linalg.norm(command[:2]))
+    cadence = GAIT_BASE_HZ + GAIT_SPEED_GAIN*speed + GAIT_YAW_GAIN*abs(command[2])
+    return float(np.clip(cadence, GAIT_MIN_HZ, GAIT_MAX_HZ))
+
+
+def advance_gait_phase(phase, command, dt=PERIOD):
+    """Advance the shared trot clock by one control step."""
+    if not np.isfinite(phase) or not np.isfinite(dt) or dt <= 0:
+        raise ValueError("Gait phase and interval must be finite and positive")
+    return float((phase + 2*np.pi*gait_frequency(command)*dt) % (2*np.pi))
+
+
+def observation(positions, previous_positions, previous_action, command, dt=PERIOD,
+                phase=None):
     q = np.asarray(positions, dtype=float)
     if not np.isfinite(dt) or dt <= 0:
         raise ValueError("Observation interval must be positive")
@@ -27,7 +52,12 @@ def observation(positions, previous_positions, previous_action, command, dt=PERI
     result = np.concatenate((q/np.pi, velocity, previous_action, command)).astype(np.float32)
     if result.shape != (39,) or not np.isfinite(result).all():
         raise ValueError("Policy requires twelve fresh joint positions and a finite velocity command")
-    return result
+    if phase is None:
+        return result
+    if not np.isfinite(phase):
+        raise ValueError("Gait phase must be finite")
+    clock = np.array([np.sin(phase), np.cos(phase)], dtype=np.float32)
+    return np.concatenate((result, clock))
 
 
 def action_targets(action, previous_target, bounds, nominal=NOMINAL, speed=POLICY_SPEED):
@@ -46,11 +76,14 @@ class Policy:
         if path.stat().st_size > 2_000_000:
             raise ValueError("Policy file exceeds 2 MB")
         self.document = doc = json.loads(path.read_text(encoding="utf-8"))
-        if (doc.get("schema_version") != 1 or doc.get("servos") != list(SERVOS)
+        version = doc.get("schema_version")
+        if (version not in (1, 2) or doc.get("servos") != list(SERVOS)
                 or doc.get("signature") != configuration_signature()
                 or doc.get("period") != PERIOD or doc.get("action_scale") != ACTION_SCALE
                 or doc.get("speed") != POLICY_SPEED):
             raise ValueError("Policy does not match this robot's geometry, calibration or control contract")
+        # Schema 1 is the legacy 39-input policy; schema 2 adds sin/cos gait phase.
+        self.observation_size = 39 if version == 1 else 41
         self.nominal = np.asarray(doc["nominal"], dtype=float)
         self.bounds = np.asarray(doc["bounds"], dtype=float)
         if (self.nominal.shape != (12,) or self.bounds.shape != (12, 2)
@@ -60,9 +93,9 @@ class Policy:
             raise ValueError("Invalid policy nominal pose or bounds")
         self.layers = []
         self.command_limits()
-        sizes = (39, 64, 64, 12)
+        sizes = (self.observation_size, 64, 64, 12)
         if len(doc["layers"]) != 3:
-            raise ValueError("Expected a 39/64/64/12 policy network")
+            raise ValueError(f"Expected a {self.observation_size}/64/64/12 policy network")
         for i, layer in enumerate(doc["layers"]):
             weight, bias = np.asarray(layer["weight"]), np.asarray(layer["bias"])
             if (weight.shape != (sizes[i+1], sizes[i]) or bias.shape != (sizes[i+1],)
@@ -132,7 +165,7 @@ class Policy:
 
     def predict(self, obs):
         value = np.asarray(obs)
-        if value.shape != (39,) or not np.isfinite(value).all():
+        if value.shape != (self.observation_size,) or not np.isfinite(value).all():
             raise ValueError("Invalid policy observation")
         for index, (weight, bias) in enumerate(self.layers):
             value = weight @ value + bias
@@ -147,7 +180,7 @@ def export_policy(agent, env, path):
     layers = [module for module in agent.policy.mlp_extractor.policy_net
               if isinstance(module, torch.nn.Linear)] + [agent.policy.action_net]
     document = {
-        "schema_version": 1, "servos": list(SERVOS), "signature": configuration_signature(),
+        "schema_version": 2, "servos": list(SERVOS), "signature": configuration_signature(),
         "period": PERIOD, "action_scale": ACTION_SCALE, "speed": POLICY_SPEED,
         "nominal": env.sim.initial.tolist(), "bounds": env.sim.bounds.tolist(),
         "training_steps": int(agent.num_timesteps),

@@ -19,6 +19,7 @@ from simulation.environment import (  # noqa: E402
     posture_terms,
     progress_from_step,
     ramp,
+    SEGMENT_PROGRESS_WEIGHT,
     speed_error_ratio,
     stability_terms,
     standstill_drift,
@@ -26,7 +27,7 @@ from simulation.environment import (  # noqa: E402
     weighted_progress,
     world_command,
 )
-from simulation.policy import PERIOD  # noqa: E402
+from simulation.policy import PERIOD, gait_frequency  # noqa: E402
 
 
 class MovementDeficitTests(unittest.TestCase):
@@ -311,6 +312,49 @@ class RewardSignTests(unittest.TestCase):
 
         self.assertEqual(slip_penalty(stationary), 0.)
         self.assertGreater(slip_penalty(moved), 0.)
+        env.close()
+
+    def test_step_reports_gait_metrics_and_phase_observation(self):
+        env = WalkingEnv(randomize=False, motions=("forward_backward",),
+                         speed_levels=("fast",))
+        try:
+            with patch.object(env.sim, "step", lambda count: None), \
+                    patch.object(env.sim, "metrics", return_value={"height": .16, "tilt": 0.}):
+                env.reset(options={"command": (.1, 0., 0.)})
+                obs, _reward, _terminated, _truncated, info = env.step(np.zeros(12))
+            for key in ("gait_percent", "diagonal_coherence", "foot_slip", "cadence_hz",
+                        "body_oscillation", "duty_error", "gait_phase",
+                        "segment_progress_bonus"):
+                self.assertIn(key, info)
+            phase = info["gait_phase"]
+            np.testing.assert_allclose(
+                obs[-2:], [np.sin(phase), np.cos(phase)], atol=1e-6)
+            self.assertGreater(info["cadence_hz"], gait_frequency((0., 0., 0.)))
+        finally:
+            env.close()
+
+    def test_segment_progress_rewards_sustained_travel(self):
+        env = WalkingEnv(randomize=False, motions=("forward_backward",),
+                         speed_levels=("fast",), episode_seconds=41*PERIOD)
+        step = np.array([.1 * PERIOD, 0., 0.])
+
+        def final_bonus(displacements):
+            moves = iter(displacements)
+
+            def move(_count):
+                env.sim.data.body("base").xpos[:] += next(moves)
+
+            with patch.object(env.sim, "step", side_effect=move), \
+                    patch.object(env.sim, "metrics",
+                                 return_value={"height": .16, "tilt": 0.}):
+                env.reset(options={"command": (.1, 0., 0.)})
+                infos = [env.step(np.zeros(12))[4] for _ in displacements]
+            return infos[-1]["segment_progress_bonus"]
+
+        sustained = final_bonus([step] * env.command_segment_steps)
+        oscillating = final_bonus([step, -step] * (env.command_segment_steps//2))
+        self.assertAlmostEqual(sustained, SEGMENT_PROGRESS_WEIGHT)
+        self.assertEqual(oscillating, 0.)
         env.close()
 
 

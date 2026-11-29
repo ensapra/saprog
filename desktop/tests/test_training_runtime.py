@@ -13,14 +13,25 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from simulation.resources import limit_cpu_threads, select_device, worker_count
 from simulation.train import argument_parser
 from simulation.training_runtime import (
+    BODY_OSCILLATION_GATE,
+    DIRECTION_GATE_PERCENT,
+    FALL_FREE_GATE_PERCENT,
+    FOOT_SLIP_GATE_METRES_PER_SECOND,
+    GAIT_GATE_PERCENT,
+    PROGRESS_GATE_PERCENT,
+    STAND_DRIFT_GATE_METRES,
     StopRequest,
     TrainingSession,
     atomic_checkpoint,
+    deployment_gates,
+    evaluation_contract,
     evaluate,
     selection_score,
     train_continuously,
@@ -202,6 +213,65 @@ class EvaluationTests(unittest.TestCase):
         self.assertIsNone(result["per_command"][1]["progress_percent"])
         self.assertAlmostEqual(result["standstill_drift"], .002)
 
+    def test_evaluation_aggregates_gait_metrics_from_moving_commands(self):
+        gait_info = {"diagonal_coherence": .8, "foot_slip": .012,
+                     "cadence_hz": 2.1, "body_oscillation": .1, "duty_error": .05}
+        moving = {**gait_info, "progress": .005, "expected_progress": .005,
+                  "body_speed": .1, "target_speed": .1, "standstill_drift": 0.}
+        standing = {"progress": 0., "expected_progress": 0., "body_speed": 0.,
+                    "target_speed": 0., "standstill_drift": .001}
+        stepping = iter([("observation", 1., False, True, moving),
+                         ("observation", 1., False, True, standing)])
+        env = SimpleNamespace(commands=((.1, 0., 0.), (0., 0., 0.)), max_steps=1)
+        env.reset = Mock(return_value=("observation", {}))
+        env.step = Mock(side_effect=lambda action: next(stepping))
+        agent = Mock()
+        agent.predict.return_value = ("action", None)
+        result = evaluate(agent, env, StopRequest(), episodes=1)
+        self.assertEqual(result["gait_percent"], 80)
+        self.assertAlmostEqual(result["foot_slip"], .012)
+        self.assertAlmostEqual(result["cadence_hz"], 2.1)
+        self.assertAlmostEqual(result["body_oscillation"], .1)
+        self.assertAlmostEqual(result["duty_error"], .05)
+        self.assertEqual(result["per_command"][1]["gait_percent"], None)
+        self.assertTrue(result["gates"]["diagonal_gait"])
+
+    def test_evaluation_contract_uses_version_three(self):
+        env = SimpleNamespace(commands=((0., 0., 0.),), max_steps=200, randomize=True,
+                              sim=SimpleNamespace(bounds=np.zeros((12, 2)),
+                                                  initial=np.zeros(12)))
+        contract = evaluation_contract(env, 10000, 2)
+        self.assertEqual(contract["evaluation_version"], 3)
+        self.assertEqual(len(contract["task_sha256"]), 64)
+        self.assertEqual(contract["episodes_per_command"], 2)
+
+    def test_deployment_gates_check_every_acceptance_criterion(self):
+        passing = {
+            "commands_evaluated": 2,
+            "per_command": [{"progress_percent": 80}, {"progress_percent": 60}],
+            "progress_percent": 75, "fall_free_percent": 100,
+            "standstill_drift": .001, "gait_percent": 70,
+            "foot_slip": .01, "body_oscillation": .1,
+        }
+        self.assertTrue(all(deployment_gates(passing).values()))
+        failures = (
+            ({"commands_evaluated": 3}, "complete_sweep"),
+            ({"progress_percent": PROGRESS_GATE_PERCENT-1}, "directional_progress"),
+            ({"per_command": [{"progress_percent": DIRECTION_GATE_PERCENT-1},
+                              {"progress_percent": 60}]}, "every_direction"),
+            ({"fall_free_percent": FALL_FREE_GATE_PERCENT-1}, "fall_free"),
+            ({"standstill_drift": STAND_DRIFT_GATE_METRES+.001}, "standstill"),
+            ({"gait_percent": GAIT_GATE_PERCENT-1}, "diagonal_gait"),
+            ({"foot_slip": FOOT_SLIP_GATE_METRES_PER_SECOND+.001}, "foot_slip"),
+            ({"body_oscillation": BODY_OSCILLATION_GATE+.1}, "body_oscillation"),
+        )
+        for changes, gate in failures:
+            with self.subTest(gate=gate):
+                result = {**passing, **changes}
+                gates = deployment_gates(result)
+                self.assertFalse(gates[gate], gate)
+                self.assertFalse(gates["pass"])
+
     def test_selection_score_prefers_progress_survival_and_stand(self):
         good = {"progress_percent": 90, "fall_free_percent": 100, "standstill_drift": 0.}
         poor = {"progress_percent": 10, "fall_free_percent": 40, "standstill_drift": .05}
@@ -249,6 +319,28 @@ class EvaluationTests(unittest.TestCase):
                 resumed.record_evaluation(
                     {"mean_return": 12, "progress_percent": 60, "fall_free_percent": 100})
             self.assertEqual(resumed.state["best_score"], 11)
+
+    @unittest.skipUnless(HAS_RL, "Optional RL dependencies required")
+    def test_record_evaluation_persists_gates_and_contract(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch("simulation.policy.export_policy"), \
+                patch("simulation.training_runtime.atomic_checkpoint"):
+            agent = SimpleNamespace(num_timesteps=100)
+            output = Path(folder)/"policy.json"
+            session = TrainingSession(
+                agent, None, output, {"evaluation_version": 3, "commands": []})
+            session.record_evaluation({
+                "mean_return": 10, "progress_percent": 75, "fall_free_percent": 100,
+                "standstill_drift": .001, "commands_evaluated": 2,
+                "per_command": [{"progress_percent": 80}, {"progress_percent": 60}],
+                "gait_percent": 70, "foot_slip": .01, "body_oscillation": .1,
+            })
+            best = json.loads(session.best_metrics.read_text(encoding="utf-8"))
+            history = [json.loads(line) for line in
+                       session.history.read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(best["gates"]["pass"])
+            self.assertTrue(history[0]["gates"]["pass"])
+            self.assertEqual(best["contract"]["evaluation_version"], 3)
 
 
 def failing_factory():

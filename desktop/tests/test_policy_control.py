@@ -20,7 +20,7 @@ from controller_input.policy_control import velocity_command
 from PySide6.QtCore import QSettings
 from simulation.model import SERVOS
 from simulation.policy import Policy
-from simulation.training import CommandSampler
+from simulation.training import CURRICULUM_STAGES, CommandSampler
 from tabs.controller import ControllerTab
 from test_controller import FakeManager, FakeMonitor, dispose
 
@@ -115,6 +115,39 @@ class TrainingCoverageTests(unittest.TestCase):
         self.assertTrue(np.any(later[:, 2] != 0.))
         self.assertTrue(np.any(np.all(later[:, :2] != 0, axis=1)))
 
+    def test_curriculum_stages_progress_to_full_coverage(self):
+        self.assertEqual(CURRICULUM_STAGES, (400, 1200, 2500, 5000))
+        sampler = CommandSampler(curriculum=True)
+        rng = np.random.default_rng(11)
+        limits = np.asarray(sampler.limits, dtype=float)
+
+        for _ in range(CURRICULUM_STAGES[0]):
+            sampler.sample(rng)
+        gait_warmup = np.array([sampler.sample(rng) for _ in range(500)])
+        self.assertTrue(np.all(gait_warmup[:, 2] == 0.))
+        nonzero = gait_warmup[np.any(gait_warmup[:, :2] != 0, axis=1)]
+        self.assertGreater(len(nonzero), 0)
+        ratios = np.abs(nonzero[:, :2]) / limits[:2]
+        self.assertTrue(np.all(ratios <= .2 + 1e-12))
+        self.assertTrue(np.any(ratios >= .05 - 1e-12))
+
+        for _ in range(CURRICULUM_STAGES[1]-CURRICULUM_STAGES[0]):
+            sampler.sample(rng)
+        translation = np.array([sampler.sample(rng) for _ in range(500)])
+        self.assertTrue(np.all(translation[:, 2] == 0.))
+        self.assertTrue(np.any(np.all(translation[:, :2] != 0, axis=1)))
+
+        for _ in range(CURRICULUM_STAGES[2]-CURRICULUM_STAGES[1]):
+            sampler.sample(rng)
+        turns = np.array([sampler.sample(rng) for _ in range(1000)])
+        self.assertTrue(np.any(turns[:, 2] != 0.))
+        self.assertTrue(np.all(np.abs(turns[:, 2]) <= limits[2]*(2/3) + 1e-12))
+
+        for _ in range(CURRICULUM_STAGES[3]-CURRICULUM_STAGES[2]):
+            sampler.sample(rng)
+        full = np.array([sampler.sample(rng) for _ in range(2000)])
+        self.assertTrue(np.any(np.abs(full[:, 2]) > limits[2]*(2/3)))
+
     def test_disabled_families_and_selected_bands(self):
         sampler = CommandSampler(("forward_backward", "turning"), ("medium",),
                                  forward_speed=.12, turn_speed=.3)
@@ -140,7 +173,7 @@ class TrainingCoverageTests(unittest.TestCase):
             env.steps = 39
             with patch.object(env.command_sampler, "sample", return_value=(.02, -.01, .1)):
                 obs, *_ = env.step(np.zeros(12))
-            np.testing.assert_allclose(obs[-3:], [.02, -.01, .1])
+            np.testing.assert_allclose(obs[-5:-2], [.02, -.01, .1])
         finally:
             env.close()
 

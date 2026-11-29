@@ -47,6 +47,8 @@ def summarize_command(command, stats):
              if stats["moving_target_sum"] > 0 else None)
     progress = (round(100 * stats["progress_sum"] / stats["expected_sum"])
                 if stats["expected_sum"] > 0 else None)
+    gait_steps = stats.get("gait_steps", 0)
+    gait = stats.get("gait_sum", 0.)/gait_steps if gait_steps else None
     return {
         "command": list(command),
         "tracking_percent": round(100 * stats["tracking_sum"] / steps) if steps else 0,
@@ -57,6 +59,12 @@ def summarize_command(command, stats):
         "net_progress": stats["progress_sum"],
         "expected_progress": stats["expected_sum"],
         "standstill_drift": stats["drift_sum"],
+        "gait_percent": round(100 * gait) if gait is not None else None,
+        "foot_slip": stats.get("slip_sum", 0.)/gait_steps if gait_steps else None,
+        "cadence_hz": stats.get("cadence_sum", 0.)/gait_steps if gait_steps else None,
+        "body_oscillation": (stats.get("oscillation_sum", 0.)/gait_steps
+                             if gait_steps else None),
+        "duty_error": stats.get("duty_sum", 0.)/gait_steps if gait_steps else None,
         "fall_free_percent": round(100 * (episodes - stats["falls"]) / episodes)
                              if episodes else 0,
         "mean_return": sum(returns) / len(returns) if returns else 0.,
@@ -82,6 +90,9 @@ class LivePolicyEvaluation:
         self.tracking_sum = self.speed_sum = self.target_speed_sum = 0.
         self.moving_speed_sum = self.moving_target_sum = 0.
         self.progress_sum = self.expected_sum = self.drift_sum = 0.
+        self.gait_sum = self.slip_sum = self.cadence_sum = 0.
+        self.oscillation_sum = self.duty_sum = 0.
+        self.gait_steps = 0
         self.step_count = 0
         self.command_stats = {command: self._new_stats() for command in self.commands}
         self._reset_episode()
@@ -91,7 +102,9 @@ class LivePolicyEvaluation:
         return {"returns": [], "falls": 0, "episodes": 0, "steps": 0,
                 "tracking_sum": 0., "speed_sum": 0., "target_sum": 0.,
                 "moving_speed_sum": 0., "moving_target_sum": 0.,
-                "progress_sum": 0., "expected_sum": 0., "drift_sum": 0.}
+                "progress_sum": 0., "expected_sum": 0., "drift_sum": 0.,
+                "gait_steps": 0, "gait_sum": 0., "slip_sum": 0., "cadence_sum": 0.,
+                "oscillation_sum": 0., "duty_sum": 0.}
 
     @classmethod
     def from_policy(cls, path, profile):
@@ -144,7 +157,7 @@ class LivePolicyEvaluation:
     def advance(self):
         action = self.policy.predict(self.observation)
         before = self.env.sim.data.body("base").xpos.copy()
-        (self.observation, reward, terminated, truncated, _) = self.env.step(action)
+        (self.observation, reward, terminated, truncated, info) = self.env.step(action)
         (tracking, speed, target_speed, progress, expected,
          drift) = command_tracking(self.env.sim.data, self.env.command, before,
                                    command_world=self.command_world)
@@ -169,6 +182,23 @@ class LivePolicyEvaluation:
             self.moving_target_sum += target_speed
             stats["moving_speed_sum"] += speed
             stats["moving_target_sum"] += target_speed
+            gait_values = (float(info.get("diagonal_coherence", 0.)),
+                           float(info.get("foot_slip", 0.)),
+                           float(info.get("cadence_hz", 0.)),
+                           float(info.get("body_oscillation", 0.)),
+                           float(info.get("duty_error", 0.)))
+            self.gait_sum += gait_values[0]
+            self.slip_sum += gait_values[1]
+            self.cadence_sum += gait_values[2]
+            self.oscillation_sum += gait_values[3]
+            self.duty_sum += gait_values[4]
+            self.gait_steps += 1
+            stats["gait_sum"] += gait_values[0]
+            stats["slip_sum"] += gait_values[1]
+            stats["cadence_sum"] += gait_values[2]
+            stats["oscillation_sum"] += gait_values[3]
+            stats["duty_sum"] += gait_values[4]
+            stats["gait_steps"] += 1
         if not math.isfinite(self.current_return):
             raise ValueError("Live evaluation returned a non-finite reward")
         if not (terminated or truncated):
@@ -194,6 +224,13 @@ class LivePolicyEvaluation:
                 "net_progress": self.progress_sum,
                 "expected_progress": self.expected_sum,
                 "standstill_drift": self.drift_sum,
+                "gait_percent": (round(100 * self.gait_sum / self.gait_steps)
+                                 if self.gait_steps else None),
+                "foot_slip": self.slip_sum / self.gait_steps if self.gait_steps else None,
+                "cadence_hz": self.cadence_sum / self.gait_steps if self.gait_steps else None,
+                "body_oscillation": (self.oscillation_sum / self.gait_steps
+                                     if self.gait_steps else None),
+                "duty_error": self.duty_sum / self.gait_steps if self.gait_steps else None,
                 "per_command": self.per_command_rows(),
                 "episodes": self.total_episodes,
             }
@@ -203,6 +240,8 @@ class LivePolicyEvaluation:
             self.tracking_sum = self.speed_sum = self.target_speed_sum = 0.
             self.moving_speed_sum = self.moving_target_sum = 0.
             self.progress_sum = self.expected_sum = self.drift_sum = 0.
+            self.gait_sum = self.slip_sum = self.cadence_sum = 0.
+            self.oscillation_sum = self.duty_sum = self.gait_steps = 0
             self.step_count = 0
             self.command_stats = {command: self._new_stats() for command in self.commands}
             self._reset_episode()

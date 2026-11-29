@@ -370,15 +370,19 @@ class MuJoCoTab(QWidget):
         self.button(training_row, "Train PPO", self.train)
         self.button(training_row, "Stop training + export", self.stop_training)
         learning_form.addRow(training_row)
-        self.direction_table = QTableWidget(0, 7)
+        self.direction_table = QTableWidget(0, 11)
         self.direction_table.setHorizontalHeaderLabels([
             "Command (vx, vy, yaw)", "Track %", "Progress %", "Net / drift m",
-            "Speed m/s", "Target m/s", "Fall-free %"])
+            "Speed m/s", "Target m/s", "Gait %", "Slip m/s", "Cadence Hz",
+            "Body osc", "Fall-free %"])
         self.direction_table.setAccessibleName("Per-direction policy results")
         self.direction_table.setToolTip(
             "Progress % is net travel along the commanded direction versus expected "
             "distance; Net / drift m is signed progress for moving commands and total "
-            "drift for standstill. Enabled while training runs.")
+            "drift for standstill. Gait % is diagonal support coherence, Slip m/s is "
+            "grounded-foot sliding, Cadence Hz is the commanded gait frequency and "
+            "Body osc combines vertical and roll/pitch oscillation. Enabled while "
+            "training runs.")
         self.direction_table.horizontalHeader().setStretchLastSection(True)
         self.direction_table.setMaximumHeight(150)
         self.direction_table.setEnabled(False)
@@ -570,10 +574,18 @@ class MuJoCoTab(QWidget):
             moving = progress is not None
             distance = row["net_progress"] if moving else row["standstill_drift"]
             distance_text = f"{distance:+.3f}" if moving else f"{distance:.3f}"
+            gait = row.get("gait_percent")
+            slip = row.get("foot_slip")
+            cadence = row.get("cadence_hz")
+            oscillation = row.get("body_oscillation")
             values = (f"{command[0]:+.3f}, {command[1]:+.3f}, {command[2]:+.3f}",
                       f"{row['tracking_percent']}%",
                       "—" if progress is None else f"{progress}%", distance_text,
                       f"{row['mean_speed']:.3f}", f"{row['target_speed']:.3f}",
+                      "—" if gait is None else f"{gait}%",
+                      "—" if slip is None else f"{slip:.3f}",
+                      "—" if cadence is None else f"{cadence:.2f}",
+                      "—" if oscillation is None else f"{oscillation:.2f}",
                       f"{row['fall_free_percent']}%")
             for column, text in enumerate(values):
                 table.setItem(index, column, QTableWidgetItem(text))
@@ -736,11 +748,16 @@ class MuJoCoTab(QWidget):
                 progress_text = (f"{progress}% directional progress "
                                  f"({result.get('net_progress', 0.):+.2f} m of "
                                  f"{result.get('expected_progress', 0.):.2f} m expected)")
+            gait = result.get("gait_percent")
+            gait_text = ("" if gait is None else
+                         f" · gait {gait}% · foot slip {result.get('foot_slip') or 0.:.3f} m/s"
+                         f" · cadence {result.get('cadence_hz') or 0.:.2f} Hz"
+                         f" · body oscillation {result.get('body_oscillation') or 0.:.2f}")
             self.live_policy_status.setText(
                 f"Checkpoint {self.live_policy_steps:,} steps · mean return {score:.1f} "
                 f"({trend}; best {self.live_best_score:.1f}) · "
                 f"{result['fall_free_percent']}% fall-free · tracking {tracking}% · "
-                f"{progress_text} · "
+                f"{progress_text}{gait_text} · "
                 f"{result['mean_speed']:.2f} m/s vs {result['target_speed']:.2f} m/s commanded "
                 f"across {result['episodes']} episodes")
             self.show_direction_rows(result.get("per_command", []))

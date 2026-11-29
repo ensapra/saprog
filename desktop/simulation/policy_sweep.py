@@ -3,9 +3,10 @@
 import numpy as np
 from PySide6.QtCore import QObject, Signal
 
-from .environment import world_command
+from .environment import (contact_states, foot_geometries, foot_positions,
+                          gait_pattern_terms, world_command)
 from .live_policy import command_tracking, summarize_command
-from .policy import Policy
+from .policy import Policy, gait_frequency
 from .policy_runner import PolicyRunner
 
 
@@ -80,10 +81,18 @@ class PolicySweep(QObject):
         self.command_world = world_command(command, rotation)
         self.before = engine.data.body("base").xpos.copy()
         self.started = self.last_time = self.last_emit = self.manager.clock()
+        self.foot_geoms = foot_geometries(engine) if hasattr(engine, "model") else {}
+        self.gait_positions = foot_positions(engine, self.foot_geoms)
+        self.gait_counts = {leg: 0 for leg in self.foot_geoms}
+        self.gait_steps = 0
+        velocity = np.asarray(engine.data.qvel, dtype=float)
+        self.previous_angular_rate = velocity[3:5].copy() if velocity.size >= 5 else np.zeros(2)
         self.stats = {"returns": [0.], "falls": 0, "episodes": 1, "steps": 0,
                       "tracking_sum": 0., "speed_sum": 0., "target_sum": 0.,
                       "moving_speed_sum": 0., "moving_target_sum": 0.,
-                      "progress_sum": 0., "expected_sum": 0., "drift_sum": 0.}
+                      "progress_sum": 0., "expected_sum": 0., "drift_sum": 0.,
+                      "gait_steps": 0, "gait_sum": 0., "slip_sum": 0.,
+                      "cadence_sum": 0., "oscillation_sum": 0., "duty_sum": 0.}
         self.rows[self.index] = {**summarize_command(command, self.stats),
                                  "state": "running"}
         self.status.emit(f"Testing direction {self.index+1}/{len(self.commands)}: "
@@ -115,6 +124,28 @@ class PolicySweep(QObject):
         if target_speed > 1e-3:
             self.stats["moving_speed_sum"] += speed
             self.stats["moving_target_sum"] += target_speed
+            if self.foot_geoms:
+                positions = foot_positions(engine, self.foot_geoms)
+                contacts = contact_states(engine, self.foot_geoms)
+                for leg, touching in contacts.items():
+                    self.gait_counts[leg] += bool(touching)
+                _score, _penalty, details = gait_pattern_terms(
+                    contacts, positions, self.gait_positions, self.gait_steps,
+                    target_speed, dt)
+                self.gait_positions = positions
+                self.gait_steps += 1
+                velocity = np.asarray(engine.data.qvel, dtype=float)
+                angular_rate = velocity[3:5] if velocity.size >= 5 else np.zeros(2)
+                angular_acceleration = (angular_rate-self.previous_angular_rate)/dt
+                oscillation = float(np.clip(
+                    abs(velocity[2])/.2 + np.linalg.norm(angular_acceleration)/8., 0., 1.))
+                self.previous_angular_rate = angular_rate.copy()
+                self.stats["gait_sum"] += details["diagonal_coherence"]
+                self.stats["slip_sum"] += details["foot_slip"]
+                self.stats["cadence_sum"] += gait_frequency(self.command)
+                self.stats["oscillation_sum"] += oscillation
+                self.stats["duty_sum"] += details["duty_error"]
+                self.stats["gait_steps"] += 1
         metrics = engine.metrics()
         fallen = metrics["height"] < .065 or metrics["tilt"] > .9
         self.stats["falls"] += bool(fallen)

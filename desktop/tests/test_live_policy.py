@@ -24,7 +24,8 @@ class FakeBody:
 class FakeEnv:
     """Minimal read-only environment with a constant body velocity per step."""
 
-    def __init__(self, velocity, yaw=0., steps_per_episode=1, fall_at_step=None):
+    def __init__(self, velocity, yaw=0., steps_per_episode=1, fall_at_step=None,
+                 gait_info=None):
         body = FakeBody()
         self.sim = SimpleNamespace(data=SimpleNamespace(
             body=lambda name: body, qvel=np.zeros(6)))
@@ -34,6 +35,7 @@ class FakeEnv:
         self.yaw = yaw
         self.steps_per_episode = steps_per_episode
         self.fall_at_step = fall_at_step
+        self.gait_info = dict(gait_info or {})
         self.steps = 0
         self.resets = []
         self.close = Mock()
@@ -42,7 +44,7 @@ class FakeEnv:
         self.resets.append((seed, tuple(options["command"])))
         self.command = np.asarray(options["command"], dtype=float)
         self.steps = 0
-        return np.zeros(39), {}
+        return np.zeros(41), {}
 
     def step(self, action):
         self.body.xpos[:] += self.velocity * PERIOD
@@ -50,7 +52,7 @@ class FakeEnv:
         self.steps += 1
         terminated = self.fall_at_step == self.steps
         truncated = self.steps >= self.steps_per_episode
-        return np.zeros(39), 1., terminated, truncated, {}
+        return np.zeros(41), 1., terminated, truncated, dict(self.gait_info)
 
 
 class FakePolicy:
@@ -100,6 +102,22 @@ class LivePolicyTests(unittest.TestCase):
         self.assertAlmostEqual(evaluation.partial_speed, .08)
         self.assertEqual(evaluation.partial_progress, 100)
         self.assertEqual(evaluation.completed_episodes, 0)
+
+    def test_gait_metrics_are_aggregated_only_for_moving_commands(self):
+        env = FakeEnv((.1, 0., 0.), gait_info={
+            "diagonal_coherence": .75, "foot_slip": .02, "cadence_hz": 2.1,
+            "body_oscillation": .2, "duty_error": .05})
+        evaluation = self.evaluation(env, ((.1, 0., 0.), (0., 0., 0.)), episodes=1)
+        self.assertIsNone(evaluation.advance())
+        result = evaluation.advance()
+        self.assertEqual(result["gait_percent"], 75)
+        self.assertAlmostEqual(result["foot_slip"], .02)
+        self.assertAlmostEqual(result["cadence_hz"], 2.1)
+        self.assertAlmostEqual(result["body_oscillation"], .2)
+        self.assertAlmostEqual(result["duty_error"], .05)
+        self.assertEqual(result["per_command"][0]["gait_percent"], 75)
+        self.assertIsNone(result["per_command"][1]["gait_percent"])
+        evaluation.close()
 
     def test_per_command_breakdown_covers_every_direction(self):
         env = FakeEnv((.1, 0., 0.))

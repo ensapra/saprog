@@ -7,7 +7,8 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from servo_limits import get_servo_limits
 
 from .model import SERVOS
-from .policy import PERIOD, POLICY_SPEED, Policy, action_targets, observation
+from .policy import (PERIOD, POLICY_SPEED, Policy, action_targets, advance_gait_phase,
+                     observation)
 
 
 class PolicyRunner(QObject):
@@ -60,6 +61,7 @@ class PolicyRunner(QObject):
         self.feedback, self.stamp, self.used_stamp = None, None, None
         self.previous_q = self.previous_target = None
         self.previous_action = np.zeros(12)
+        self.gait_phase = 0.
         self.timer.start()
         self.status_changed.emit("Policy waiting for fresh feedback")
 
@@ -149,12 +151,19 @@ class PolicyRunner(QObject):
             if np.any(q < self.bounds[:, 0]-.05) or np.any(q > self.bounds[:, 1]+.05):
                 raise ValueError("Measured joint outside policy/hardware bounds")
             dt = (self.stamp-self.used_stamp)/1e9 if self.used_stamp is not None else PERIOD
-            obs = observation(q, self.previous_q, self.previous_action, self.command, dt)
+            phased = getattr(self.policy, "observation_size", 39) == 41
+            if phased:
+                obs = observation(q, self.previous_q, self.previous_action, self.command,
+                                  dt, phase=self.gait_phase)
+            else:
+                obs = observation(q, self.previous_q, self.previous_action, self.command, dt)
             action = self.policy.predict(obs)
             targets = action_targets(action, self.previous_target, self.bounds, self.policy.nominal)
             self.pending = self.manager.publish_joint_command(SERVOS, targets.tolist(), POLICY_SPEED, self.torque)
             self.sent = now
             self.previous_q, self.previous_action, self.previous_target = q.copy(), action, targets
+            if phased:
+                self.gait_phase = advance_gait_phase(self.gait_phase, self.command)
             self.used_stamp = self.stamp
             self.last_control = control_time
         except (ValueError, RuntimeError) as error:

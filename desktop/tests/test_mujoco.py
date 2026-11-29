@@ -28,6 +28,8 @@ from simulation.policy import (  # noqa: E402
     POLICY_SPEED,
     Policy,
     action_targets,
+    advance_gait_phase,
+    gait_frequency,
     observation,
 )
 from simulation.policy_runner import PolicyRunner  # noqa: E402
@@ -40,11 +42,11 @@ HAS_MUJOCO = importlib.util.find_spec("mujoco") is not None
 
 
 def policy_document(sim):
-    return {"schema_version": 1, "servos": list(SERVOS), "signature": configuration_signature(),
+    return {"schema_version": 2, "servos": list(SERVOS), "signature": configuration_signature(),
             "period": PERIOD, "action_scale": ACTION_SCALE, "speed": POLICY_SPEED,
             "nominal": sim.initial.tolist(), "bounds": sim.bounds.tolist(),
             "layers": [{"weight": np.zeros((b, a)).tolist(), "bias": np.zeros(b).tolist()}
-                       for a, b in zip((39, 64, 64), (64, 64, 12))]}
+                       for a, b in zip((41, 64, 64), (64, 64, 12))]}
 
 
 @unittest.skipUnless(HAS_MUJOCO, "Install desktop/requirements.txt")
@@ -503,12 +505,32 @@ class PolicyContractTests(unittest.TestCase):
     def test_finite_observation_and_rate_limited_targets(self):
         obs = observation(np.zeros(12), np.zeros(12), np.zeros(12), [.1, 0, 0])
         self.assertEqual(obs.shape, (39,))
+        phased = observation(np.zeros(12), np.zeros(12), np.zeros(12), [.1, 0, 0],
+                            phase=np.pi/4)
+        self.assertEqual(phased.shape, (41,))
+        np.testing.assert_allclose(phased[:39], obs)
+        np.testing.assert_allclose(phased[39:], [np.sqrt(.5), np.sqrt(.5)], atol=1e-6)
+        with self.assertRaisesRegex(ValueError, "Gait phase"):
+            observation(np.zeros(12), np.zeros(12), np.zeros(12), [.1, 0, 0],
+                        phase=float("nan"))
         limits = np.tile([-.2, .2], (12, 1))
         targets = action_targets(np.ones(12), np.zeros(12), limits)
         self.assertTrue(np.all(targets <= .2))
         self.assertTrue(np.all(targets <= POLICY_SPEED*.111*2*np.pi/60*PERIOD+1e-12))
         with self.assertRaises(ValueError):
             action_targets(np.full(12, np.nan), np.zeros(12), limits)
+
+    def test_gait_clock_follows_commanded_cadence_and_wraps(self):
+        command = (.1, .05, .2)
+        frequency = gait_frequency(command)
+        step = advance_gait_phase(0., command)
+        self.assertAlmostEqual(step, 2*np.pi*frequency*PERIOD)
+        self.assertLess(gait_frequency((0., 0., 0.)), frequency)
+        self.assertLess(frequency, gait_frequency((.2, .05, .4)))
+        wrapped = advance_gait_phase(2*np.pi-step/2, command)
+        self.assertGreaterEqual(wrapped, 0.)
+        self.assertLess(wrapped, 2*np.pi)
+        self.assertAlmostEqual(wrapped, step/2)
 
     @unittest.skipUnless(HAS_MUJOCO and importlib.util.find_spec("stable_baselines3"),
                          "Install optional RL dependencies")
@@ -522,15 +544,20 @@ class PolicyContractTests(unittest.TestCase):
 
         env = WalkingEnv(randomize=False)
         check_env(env)
-        agent = PPO("MlpPolicy", env, seed=7, n_steps=8, batch_size=4,
+        self.assertEqual(tuple(env.observation_space.shape), (41,))
+        agent = PPO("MlpPolicy", env, seed=7, n_steps=8, batch_size=4, device="cpu",
                     policy_kwargs={"net_arch": {"pi": [64, 64], "vf": [64, 64]}})
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "export.json"
             export_policy(agent, env, path)
-            self.assertEqual(json.loads(path.read_text())["training_commands"],
+            document = json.loads(path.read_text())
+            self.assertEqual(document["schema_version"], 2)
+            self.assertEqual(np.asarray(document["layers"][0]["weight"]).shape, (64, 41))
+            self.assertEqual(document["training_commands"],
                              [list(command) for command in env.commands])
             policy = Policy(path)
-            warm_agent = PPO("MlpPolicy", env, seed=8, n_steps=8, batch_size=4,
+            self.assertEqual(policy.observation_size, 41)
+            warm_agent = PPO("MlpPolicy", env, seed=8, n_steps=8, batch_size=4, device="cpu",
                              policy_kwargs={"net_arch": {"pi": [64, 64], "vf": [64, 64]}})
             self.assertEqual(initialize_actor_from_policy(warm_agent, policy, torch),
                              agent.num_timesteps)
@@ -543,10 +570,10 @@ class PolicyContractTests(unittest.TestCase):
                 if isinstance(module, torch.nn.Linear)
             ] + [warm_agent.policy.action_net]
             for source, warm in zip(source_layers, warm_layers):
-                np.testing.assert_array_equal(source.weight.detach().numpy(),
-                                              warm.weight.detach().numpy())
-                np.testing.assert_array_equal(source.bias.detach().numpy(),
-                                              warm.bias.detach().numpy())
+                np.testing.assert_array_equal(source.weight.detach().cpu().numpy(),
+                                              warm.weight.detach().cpu().numpy())
+                np.testing.assert_array_equal(source.bias.detach().cpu().numpy(),
+                                              warm.bias.detach().cpu().numpy())
             obs, _ = env.reset(seed=7)
             for _ in range(10):
                 action, _ = agent.predict(obs, deterministic=True)

@@ -44,8 +44,10 @@ class PreviewTests(unittest.TestCase):
         self.assertIs(tab.direction_table.parent().layout(), tab.learning_form)
         headers = [tab.direction_table.horizontalHeaderItem(column).text()
                    for column in range(tab.direction_table.columnCount())]
-        self.assertIn("Progress %", headers)
-        self.assertIn("Net / drift m", headers)
+        self.assertEqual(headers, [
+            "Command (vx, vy, yaw)", "Track %", "Progress %", "Net / drift m",
+            "Speed m/s", "Target m/s", "Gait %", "Slip m/s", "Cadence Hz",
+            "Body osc", "Fall-free %"])
         self.assertFalse(tab.direction_table.isEnabled())
 
     def test_toggle_starts_and_stops_preview_without_touching_training(self):
@@ -104,7 +106,9 @@ class PreviewTests(unittest.TestCase):
                       "tracking_percent": 88, "mean_speed": .09,
                       "target_speed": .1, "speed_ratio_percent": 90,
                       "progress_percent": 85, "net_progress": .17,
-                      "expected_progress": .20, "episodes": 2}
+                      "expected_progress": .20, "episodes": 2,
+                      "gait_percent": 72, "foot_slip": .012,
+                      "cadence_hz": 2.1, "body_oscillation": .18}
             with patch.object(evaluation, "advance", return_value=result):
                 tab.step_live_policy()
             self.assertEqual(tab.live_policy_score.value(), 90)
@@ -116,6 +120,10 @@ class PreviewTests(unittest.TestCase):
             self.assertIn("0.09 m/s vs 0.10 m/s commanded", text)
             self.assertIn("85% directional progress", text)
             self.assertIn("+0.17 m of 0.20 m expected", text)
+            self.assertIn("gait 72%", text)
+            self.assertIn("foot slip 0.012 m/s", text)
+            self.assertIn("cadence 2.10 Hz", text)
+            self.assertIn("body oscillation 0.18", text)
             self.assertNotIn("target speed", text)
 
             evaluation.completed_episodes = 1
