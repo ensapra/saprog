@@ -1,6 +1,7 @@
 """Native interactive physics, shared animation playback and walking experiments."""
 
 import json
+from contextlib import contextmanager
 import sys
 import time
 import uuid
@@ -47,6 +48,8 @@ from simulation.train import PROGRESS_PREFIX
 from simulation.training import (
     MOTION_GROUPS,
     SPEED_LEVELS,
+    curriculum_stage_label,
+    curriculum_text,
     training_checkpoint_path,
     training_commands,
 )
@@ -133,6 +136,7 @@ class MuJoCoTab(QWidget):
         self.active_source = ""
         self.training_buffer = b""
         self.training_completed = 0
+        self.training_stage = ""
         self.training_total = 0
         self.live_policy_evaluation = None
         self.live_policy_path = None
@@ -433,13 +437,6 @@ class MuJoCoTab(QWidget):
         self.training_workers.setMinimumWidth(130)
         self.training_workers.setAccessibleName("CPU rollout workers")
         resources.addWidget(self.training_workers)
-        resources.addWidget(QLabel("Device"))
-        self.training_device = QComboBox()
-        self.training_device.addItems(["auto", "cpu", "cuda"])
-        self.training_device.setAccessibleName("Policy device")
-        self.training_device.setToolTip(
-            "Auto probes CUDA and reports CPU fallback. CPU is usually faster for this small network.")
-        resources.addWidget(self.training_device)
         resources.addStretch(1)
         run_form.addRow("CPU workers", resources)
         run_layout.addLayout(run_form)
@@ -819,29 +816,61 @@ class MuJoCoTab(QWidget):
                 return index
         return None
 
-    def _highlight_active_row(self):
+    def _style_row(self, index, highlighted):
         table = self.direction_table
-        active = self._active_row()
-        for index in range(table.rowCount()):
-            highlighted = index == active
-            for column in range(table.columnCount()):
-                item = table.item(index, column)
-                if item is None:
-                    continue
+        for column in range(table.columnCount()):
+            item = table.item(index, column)
+            if item is None:
+                continue
+            if item.font().bold() != highlighted:
                 font = QFont(item.font())
                 font.setBold(highlighted)
                 item.setFont(font)
-                item.setBackground(QColor(ACCENT) if highlighted else QColor(0, 0, 0, 0))
-                if highlighted:
-                    item.setForeground(QColor(WHITE))
-                else:
-                    item.setData(Qt.ItemDataRole.ForegroundRole, None)
-            first = table.item(index, 0)
-            if first is not None:
-                text = first.text().removeprefix("▶ ")
-                first.setText(f"▶ {text}" if highlighted else text)
-        if active is not None:
+            item.setBackground(QColor(ACCENT) if highlighted else QColor(0, 0, 0, 0))
+            if highlighted:
+                item.setForeground(QColor(WHITE))
+            else:
+                item.setData(Qt.ItemDataRole.ForegroundRole, None)
+        first = table.item(index, 0)
+        if first is not None:
+            text = first.text().removeprefix("▶ ")
+            wanted = f"▶ {text}" if highlighted else text
+            if first.text() != wanted:
+                first.setText(wanted)
+
+    def _highlight_active_row(self):
+        # Restyle only the rows whose highlight changes. Restyling every cell on
+        # each sweep update made the ResizeToContents header re-measure whole
+        # columns hundreds of times a second and starved the simulation.
+        table = self.direction_table
+        active = self._active_row()
+        previous = getattr(self, "_highlighted_row", None)
+        with self._batched_direction_table():
+            for index in {previous, active} - {None}:
+                if index < table.rowCount():
+                    self._style_row(index, index == active)
+        self._highlighted_row = active
+        if active is not None and active != previous:
             table.scrollToItem(table.item(active, 0))
+
+    @contextmanager
+    def _batched_direction_table(self):
+        """Apply many cell changes with one repaint and one column-size pass."""
+        table = self.direction_table
+        header = table.horizontalHeader()
+        if getattr(self, "_direction_table_batch", False):
+            yield
+            return
+        self._direction_table_batch = True
+        table.setUpdatesEnabled(False)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        try:
+            yield
+        finally:
+            table.resizeColumnsToContents()
+            header.setStretchLastSection(True)
+            table.setUpdatesEnabled(True)
+            self._direction_table_batch = False
 
     def update_direction_table_state(self):
         running = self.training is not None
@@ -852,7 +881,22 @@ class MuJoCoTab(QWidget):
 
     def show_direction_rows(self, rows):
         table = self.direction_table
-        table.setRowCount(len(rows))
+        with self._batched_direction_table():
+            if table.rowCount() != len(rows):
+                table.setRowCount(len(rows))
+                self._highlighted_row = None
+            self._fill_direction_rows(rows)
+        self.update_direction_table_state()
+        self._highlight_active_row()
+        if self.active_command is not None:
+            # Rows may have arrived after the command; refresh the banner's note.
+            command, source = self.active_command, self.active_source
+            self.active_command = None
+            self.set_active_command(command, source)
+
+    def _fill_direction_rows(self, rows):
+        table = self.direction_table
+        highlighted = getattr(self, "_highlighted_row", None)
         for index, row in enumerate(rows):
             command = row["command"]
             progress = row.get("progress_percent")
@@ -875,21 +919,26 @@ class MuJoCoTab(QWidget):
                       "—" if oscillation is None else f"{oscillation:.2f}",
                       f"{row['fall_free_percent']}%")
             for column, text in enumerate(values):
-                item = QTableWidgetItem(text)
+                if column == 0 and index == highlighted:
+                    text = f"▶ {text}"  # keep the active row's marker in place
+                item = table.item(index, column)
+                if item is None:
+                    item = QTableWidgetItem(text)
+                    table.setItem(index, column, item)
+                elif item.text() != text:
+                    item.setText(text)
                 if column == 0:
-                    item.setData(Qt.ItemDataRole.UserRole, [float(value) for value in command])
-                    item.setToolTip(describe_command(command))
-                table.setItem(index, column, item)
-        self.update_direction_table_state()
-        self._highlight_active_row()
-        if self.active_command is not None:
-            # Rows may have arrived after the command; refresh the banner's note.
-            command, source = self.active_command, self.active_source
-            self.active_command = None
-            self.set_active_command(command, source)
+                    key = [float(value) for value in command]
+                    if item.data(Qt.ItemDataRole.UserRole) != key:
+                        item.setData(Qt.ItemDataRole.UserRole, key)
+                        item.setToolTip(describe_command(command))
 
     def state_changed(self):
-        if self.renderer is not None:
+        # Resets keep the model, and render_view rebuilds the renderer itself
+        # when the model changes. Rebuilding on every reset blocked the GUI
+        # thread ~0.2-0.4 s per direction during "Test all directions", long
+        # enough for the policy runner's 0.25 s feedback watchdog to stop it.
+        if self.renderer is not None and self.manager.engine is None:
             self.renderer.close()
             self.renderer = None
             self.render_model = None
@@ -1127,6 +1176,7 @@ class MuJoCoTab(QWidget):
         self.stop_file = output.parent / f".stop-{uuid.uuid4().hex}"
         self.training_buffer = b""
         self.training_completed = 0
+        self.training_stage = ""
         rollout_size = 512 * worker_count(self.training_workers.value())
         self.training_total = (None if self.continuous_training.isChecked() else
                                ((self.training_steps.value()+rollout_size-1)//rollout_size)*rollout_size)
@@ -1149,7 +1199,6 @@ class MuJoCoTab(QWidget):
         process.errorOccurred.connect(self.training_error)
         arguments = [
             "-m", "simulation.train", "--workers", str(self.training_workers.value()),
-            "--device", self.training_device.currentText(),
             "--bounds", str(Path(self.bounds.text()).resolve()),
             "--output", str(output), "--stop-file", str(self.stop_file),
             "--motions", *motions, "--speed-levels", *speed_levels,
@@ -1176,11 +1225,14 @@ class MuJoCoTab(QWidget):
             self.status.setText("Finishing training step and exporting policy…")
 
     def show_training_progress(self, phase):
+        stage = getattr(self, "training_stage", "")
+        stage = f" · {stage}" if stage else ""
         if self.training_total is None:
-            self.training_progress.setFormat(f"{phase} — {self.training_completed:,} steps · continuous")
+            self.training_progress.setFormat(
+                f"{phase}{stage} — {self.training_completed:,} steps · continuous")
         else:
             self.training_progress.setFormat(
-                f"{phase} — %p% · {self.training_completed:,} / {self.training_total:,} steps")
+                f"{phase}{stage} — %p% · {self.training_completed:,} / {self.training_total:,} steps")
 
     def training_output(self, data, *, final=False):
         # QProcess can split a progress record (or UTF-8 character) across reads.
@@ -1210,18 +1262,19 @@ class MuJoCoTab(QWidget):
                     round(completed/total*self.training_progress.maximum()) if total else 0)
                 phase = {"exporting": "Exporting policy", "evaluating": "Evaluating"}.get(
                     record.get("phase"), "Training")
-                if "device" in record:
+                if "workers" in record:
                     elapsed = int(record.get("elapsed_seconds", 0))
                     best_return = record.get("best_return")
                     best_text = "—" if best_return is None else f"{best_return:.1f}"
                     self.training_details.setText(
-                        f"{record['device']} · {record['workers']} CPU workers · "
+                        f"{record['workers']} CPU workers · "
                         f"{record.get('steps_per_second', 0):,.0f} steps/s · "
                         f"{elapsed // 3600}:{elapsed // 60 % 60:02d}:{elapsed % 60:02d} elapsed · "
                         f"{record.get('lifetime_steps', completed):,} lifetime steps\n"
                         f"Best selection: {record.get('best_selection')} · "
-                        f"Best return: {best_text} · "
-                        f"Curriculum: {', '.join(record.get('curriculum', [])) or 'initializing'}")
+                        f"Best return: {best_text}\n"
+                        f"{curriculum_text(record)}")
+                    self.training_stage = curriculum_stage_label(record)
                 if self.stop_file is not None and self.stop_file.exists():
                     phase = "Stopping / exporting"
                 self.show_training_progress(phase)

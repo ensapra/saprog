@@ -99,7 +99,7 @@ class TrainingProgressTests(unittest.TestCase):
             arguments = start.call_args.args[1]
             self.assertNotIn("--steps", arguments)
             self.assertEqual(arguments[arguments.index("--workers") + 1], "0")
-            self.assertEqual(arguments[arguments.index("--device") + 1], "auto")
+            self.assertNotIn("--device", arguments)
             motions_index = arguments.index("--motions")
             speeds_index = arguments.index("--speed-levels")
             self.assertEqual(arguments[motions_index + 1:speeds_index],

@@ -101,18 +101,15 @@ and bands are selected by default; speed defaults are 0.1 m/s, 0.05 m/s and
 0.4 rad/s, respectively. Press **Train PPO**. **Continuous training** is enabled
 by default and runs until stopped, with no iteration or time limit. Disable it
 only when you want an explicit additional-step budget. The CPU rollout worker
-count and policy device are configurable in the UI. Automatic workers reserve
+count is configurable in the UI. Automatic workers reserve
 one available logical CPU and use at most four workers (one on small machines).
 Numerical libraries and PyTorch use one CPU thread per process to avoid nested
 thread pools. Multiple workers use Windows-compatible `spawn` on every platform;
 startup errors, worker crashes and worker timeouts fail the run with diagnostics.
 They never silently reduce the worker count. Each worker runs headless CPU physics.
 
-Automatic device selection probes CUDA execution when PyTorch reports availability;
-an incompatible build or missing device produces a logged CPU fallback. Explicit
-CUDA selection fails clearly if unusable. This small PPO network may run faster
-on CPU, so compare the reported steps/second with **cpu** selected. No GPU speedup
-is assumed. Progress includes session steps, lifetime steps, elapsed seconds,
+PPO always trains on the CPU: the policy network is small enough that GPU
+transfer overhead outweighs any speedup, so CUDA is not supported. Progress includes session steps, lifetime steps, elapsed seconds,
 throughput (including evaluation/save overhead), selected resources, best
 selection score and best mean evaluation return. Continuous progress has no
 invented percentage.
@@ -149,7 +146,7 @@ boundary-based intervals, not hard wall-clock deadlines.
 To resume, select the same output and **Continue previous training**, or pass
 `--resume`. This restores actor, critic, optimizer, lifetime step count and
 evaluation state. Simulation episodes and random streams restart; this is not a
-bit-for-bit continuation. Worker count/device may change. JSON-only recovery is
+bit-for-bit continuation. Worker count may change. JSON-only recovery is
 explicitly logged as an actor warm start with a fresh critic and optimizer. Older
 checkpoints without task metadata are logged as legacy and begin a new evaluation
 baseline. Modern checkpoints reject changed task/reward source, robot signature,
@@ -345,14 +342,13 @@ Equivalent PowerShell command (continuous):
 
 ```powershell
 $env:PYTHONPATH = 'desktop'
-python -m simulation.train --workers 0 --device auto --seed 0 --output policies/walk-v3.json `
+python -m simulation.train --workers 0 --seed 0 --output policies/walk-v3.json `
   --forward-speed 0.1 --side-speed 0.05 --turn-speed 0.4
 ```
 
 Add `--resume` to restore the latest checkpoint. Use `--steps 1000000` only for a
 bounded run; it is the additional budget on resume. `--workers 1` runs one local
-CPU environment, and larger allowed values use spawned processes. `--device cpu`
-forces CPU; `--device cuda` requires working CUDA. Save/evaluation intervals are
+CPU environment, and larger allowed values use spawned processes. Save/evaluation intervals are
 configurable with `--checkpoint-steps`, `--checkpoint-seconds`, `--eval-steps`,
 `--eval-episodes` and `--eval-seed`. `--worker-timeout` controls the worker response
 timeout. `--stop-file PATH` stops when that file exists (including at startup).

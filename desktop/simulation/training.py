@@ -19,6 +19,92 @@ FORWARD_STAGE_FACTORS = (.5, 1.)
 # polished trot; the later stages keep shaping the gait.
 CURRICULUM_PROGRESS = .5
 CURRICULUM_GAIT = .25
+# Survival is judged on training episodes, with exploration noise. Standing
+# survives that noise reliably; walking does not (a policy at 90-100% in
+# noise-free evaluations survived 62-72% of its noisy training episodes), so
+# a 95% walking bar kept runs in the forward-only stage indefinitely.
+CURRICULUM_STAND_SURVIVAL = .95
+CURRICULUM_SURVIVAL = .85
+CURRICULUM_STANDING = .95  # stand stage: share of episodes that stay put
+# What each stage samples, for progress displays.
+CURRICULUM_DESCRIPTIONS = {
+    "stand": "standstill commands only",
+    "forward": "forward commands only (half to full speed)",
+    "translation": "any translation direction incl. backward and sideways, slow/medium, no turning",
+    "slow_turns": "translation, turning and both combined, slow/medium",
+    "full": "every motion at every selected speed",
+}
+
+
+def curriculum_summary(states):
+    """Summarize per-worker curriculum states for display.
+
+    Returns the least advanced stage across workers (training data still
+    includes it), what it samples, what advancing needs, and the workers'
+    current window averages for those requirements.
+    """
+    states = [state for state in states or [] if isinstance(state, dict)]
+    if not states:
+        return None
+    stage = min(int(state["stage"]) for state in states)
+    name = CURRICULUM_STAGES[stage]
+    outcomes = [row for state in states if int(state["stage"]) == stage
+                for row in state.get("outcomes", [])]
+
+    def mean(index):
+        return sum(row[index] for row in outcomes)/len(outcomes) if outcomes else None
+    if stage == len(CURRICULUM_STAGES)-1:
+        requirements = {}
+    elif stage == 0:
+        requirements = {"survival": CURRICULUM_STAND_SURVIVAL, "standing": CURRICULUM_STANDING}
+    else:
+        requirements = {"survival": CURRICULUM_SURVIVAL, "progress": CURRICULUM_PROGRESS,
+                        "gait": CURRICULUM_GAIT}
+    current = {"survival": mean(0), "standing": mean(1), "progress": mean(1), "gait": mean(2)}
+    return {
+        "stage": stage, "name": name, "count": len(CURRICULUM_STAGES),
+        "description": CURRICULUM_DESCRIPTIONS[name],
+        "next": CURRICULUM_STAGES[stage+1] if stage+1 < len(CURRICULUM_STAGES) else None,
+        "workers": [CURRICULUM_STAGES[int(state["stage"])] for state in states],
+        "window": len(outcomes), "window_needed": CURRICULUM_WINDOW*sum(
+            int(state["stage"]) == stage for state in states),
+        "requirements": {key: {"needed": value, "current": current[key]}
+                         for key, value in requirements.items()},
+    }
+
+
+def curriculum_stage_label(record):
+    """Short stage label for a progress bar, e.g. 'stage 2/5 forward'."""
+    summary = (record or {}).get("curriculum_summary")
+    if not summary:
+        return ""
+    return f"stage {summary['stage']+1}/{summary['count']} {summary['name']}"
+
+
+def curriculum_text(record):
+    """Multi-line curriculum status for a training progress record."""
+    record = record or {}
+    summary = record.get("curriculum_summary")
+    if not summary:
+        names = record.get("curriculum") or []
+        return f"Curriculum: {', '.join(names) or 'initializing'}"
+    lines = [f"Curriculum stage {summary['stage']+1} of {summary['count']}: "
+             f"{summary['name']} — {summary['description']}"]
+    if len(set(summary["workers"])) > 1:
+        lines.append(f"Workers: {', '.join(summary['workers'])}")
+    if summary["next"] is None:
+        lines.append("Final stage: training every selected motion and speed.")
+        return "\n".join(lines)
+    checks = []
+    for key, value in summary["requirements"].items():
+        current = value["current"]
+        now = "—" if current is None else f"{100*current:.0f}%"
+        mark = "" if current is None else (" ✓" if current >= value["needed"] else "")
+        checks.append(f"{key} {now} / {100*value['needed']:.0f}%{mark}")
+    lines.append(f"Next: {summary['next']} when the last {CURRICULUM_WINDOW} episodes per worker reach "
+                 + ", ".join(checks)
+                 + f" ({summary['window']}/{summary['window_needed']} episodes recorded)")
+    return "\n".join(lines)
 
 
 def training_checkpoint_path(policy_path):
@@ -91,9 +177,10 @@ class CommandSampler:
         survival = sum(row[0] for row in self.outcomes)/len(self.outcomes)
         progress = sum(row[1] for row in self.outcomes)/len(self.outcomes)
         gait = sum(row[2] for row in self.outcomes)/len(self.outcomes)
-        competent = (progress >= .95 if self.stage == 0 else
+        competent = (progress >= CURRICULUM_STANDING if self.stage == 0 else
                      progress >= CURRICULUM_PROGRESS and gait >= CURRICULUM_GAIT)
-        if survival >= .95 and competent:
+        needed = CURRICULUM_STAND_SURVIVAL if self.stage == 0 else CURRICULUM_SURVIVAL
+        if survival >= needed and competent:
             self.stage += 1
             self.outcomes.clear()
 

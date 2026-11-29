@@ -12,7 +12,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from simulation.environment import NEAR_FALL_HEIGHT_DROP, WalkingEnv  # noqa: E402
 from simulation.policy import (  # noqa: E402
+    GAIT_PRIOR_LATERAL,
     GAIT_PRIOR_LIFT,
+    GAIT_PRIOR_MAX_STRIDE,
     GAIT_PRIOR_STANCE_OFFSET,
     GAIT_PRIOR_STANCE_PUSH,
     GAIT_PRIOR_STRIDE,
@@ -57,11 +59,12 @@ class GaitPriorTests(unittest.TestCase):
         self.assertGreaterEqual(back, 0)
         self.assertEqual(GAIT_PRIOR_STANCE_PUSH[0], GAIT_PRIOR_STANCE_PUSH[2])
         self.assertEqual(GAIT_PRIOR_STANCE_PUSH[1], GAIT_PRIOR_STANCE_PUSH[3])
-        # Sideways (no stride): standing legs hold just the correction, the
-        # swing pair at the top of its arc is lifted on top of it.
+        # At phase pi/2 every stride (here sideways) passes through zero: standing
+        # legs hold just the correction, the swing pair at the top of its arc is
+        # lifted on top of it.
         sideways = gait_prior(math.pi/2, (0., .05, 0.)).reshape(4, 3)
-        np.testing.assert_allclose(sideways[[0, 3]], stance[[0, 3]])
-        np.testing.assert_allclose(sideways[[1, 2]], stance[[1, 2]] + lift)
+        np.testing.assert_allclose(sideways[[0, 3]], stance[[0, 3]], atol=1e-12)
+        np.testing.assert_allclose(sideways[[1, 2]], stance[[1, 2]] + lift, atol=1e-12)
         contract = gait_prior_contract()
         self.assertEqual(contract["stance_offset"], GAIT_PRIOR_STANCE_OFFSET)
         self.assertEqual(contract["stance_push"], list(GAIT_PRIOR_STANCE_PUSH))
@@ -70,7 +73,8 @@ class GaitPriorTests(unittest.TestCase):
         # A correction that changes within the cycle adds joint speed the
         # servos cannot follow; the constant one leaves the original margin.
         increment = POLICY_SPEED*SPEED_UNIT*PERIOD
-        for command in ((.1, 0., 0.), (-.1, 0., 0.), (.05, 0., 0.), (0., 0., .4)):
+        for command in ((.1, 0., 0.), (-.1, 0., 0.), (.05, 0., 0.), (0., 0., .4),
+                        (0., .05, 0.), (0., -.05, 0.), (.1, 0., .4), (.07, .035, -.4)):
             step = 2*math.pi*gait_frequency(np.asarray(command))*PERIOD
             phases = np.linspace(0., 2*math.pi, 2001)
             values = np.array([gait_prior(p, command) for p in phases])
@@ -79,14 +83,14 @@ class GaitPriorTests(unittest.TestCase):
 
     def test_diagonal_pairs_swing_in_antiphase(self):
         # sin(phase) > 0: front_right/back_left stand, back_right/front_left swing.
-        # A pure sideways command lifts without any fore/aft stride.
+        # At phase pi/2 and 3pi/2 the (here sideways) stride passes through zero.
         # Every leg also carries the constant stance correction while moving.
         offset = gait_prior_stance().reshape(4, 3)
         lifted = gait_prior(math.pi/2, (0., .05, 0.)).reshape(4, 3) - offset
-        np.testing.assert_allclose(lifted[[1, 2]], [GAIT_PRIOR_LIFT]*2)
+        np.testing.assert_allclose(lifted[[1, 2]], [GAIT_PRIOR_LIFT]*2, atol=1e-12)
         np.testing.assert_allclose(lifted[[0, 3]], np.zeros((2, 3)), atol=1e-12)
         swapped = gait_prior(3*math.pi/2, (0., .05, 0.)).reshape(4, 3) - offset
-        np.testing.assert_allclose(swapped[[0, 3]], [GAIT_PRIOR_LIFT]*2)
+        np.testing.assert_allclose(swapped[[0, 3]], [GAIT_PRIOR_LIFT]*2, atol=1e-12)
         np.testing.assert_allclose(swapped[[1, 2]], np.zeros((2, 3)), atol=1e-12)
 
     def test_stride_follows_commanded_direction_and_turn(self):
@@ -103,6 +107,34 @@ class GaitPriorTests(unittest.TestCase):
         # Counter-clockwise: right feet stride forward, left feet backward.
         self.assertGreater(turn[0] @ stride, 0)
         self.assertLess(turn[3] @ stride, 0)
+
+    def stride_components(self, command):
+        """Signed fore/aft and sideways toe reach per leg at phase 0 (m)."""
+        offset = gait_prior_stance().reshape(4, 3)
+        prior = gait_prior(0., command).reshape(4, 3) - offset
+        right, left = (np.asarray(v) for v in GAIT_PRIOR_LATERAL)
+        basis = [np.column_stack((GAIT_PRIOR_STRIDE, right if leg < 2 else left)) for leg in range(4)]
+        return np.array([np.linalg.lstsq(basis[leg], prior[leg], rcond=None)[0] for leg in range(4)])
+
+    def test_sideways_command_strides_sideways(self):
+        left = self.stride_components((0., .05, 0.))
+        np.testing.assert_allclose(left[:, 0], 0., atol=1e-9)
+        # Mid-stance pair (FR, BL) pushes toward the right so the body moves left.
+        self.assertGreater(left[0, 1], 0.)
+        self.assertGreater(left[3, 1], 0.)
+        np.testing.assert_allclose(self.stride_components((0., -.05, 0.)), -left, atol=1e-12)
+
+    def test_walking_turn_keeps_its_curve_when_strides_are_capped(self):
+        straight = self.stride_components((.1, 0., 0.))
+        turning = self.stride_components((.1, 0., .4))
+        # Walking alone already uses the full stride; the turn must still make
+        # the right feet (FR) out-stride the left feet (BL's pair partner FL is
+        # in the other pair, so compare legs at the same phase: FR vs BL).
+        self.assertGreater(abs(turning[0, 0]), abs(turning[3, 0]))
+        self.assertFalse(np.allclose(turning, straight))
+        for command in ((.1, 0., .4), (0., .05, .4), (.07, .035, 0.)):
+            reach = np.linalg.norm(self.stride_components(command), axis=1)
+            self.assertLessEqual(reach.max(), GAIT_PRIOR_MAX_STRIDE + 1e-9)
 
     def test_prior_moves_body_in_commanded_direction_without_policy(self):
         env = WalkingEnv(randomize=False)

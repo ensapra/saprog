@@ -186,9 +186,11 @@ class RewardRegressionTests(unittest.TestCase):
             expected, *_ = env.step(np.zeros(12))
         np.testing.assert_allclose(expected[-2:],
                                    [np.sin(runner.gait_phase), np.cos(runner.gait_phase)], atol=1e-6)
-        runner.imu[next(iter(runner.imu))] = (np.zeros(3), 0., 0)
+        # An IMU sample received a second before the runner's watchdog clock
+        # (simulated time here) is stale and must stop the policy.
+        runner.imu[next(iter(runner.imu))] = (np.zeros(3), runner._now()-1., 0)
         manager.feedback()  # Fresh samples replace old samples only at newer stamps.
-        runner.imu[next(iter(runner.imu))] = (np.zeros(3), 0., 0)
+        runner.imu[next(iter(runner.imu))] = (np.zeros(3), runner._now()-1., 0)
         runner.tick()
         self.assertIsNone(runner.owner)
 

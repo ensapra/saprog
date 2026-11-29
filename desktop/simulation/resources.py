@@ -24,19 +24,3 @@ def limit_cpu_threads():
                  "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
         os.environ[name] = "1"
 
-
-def select_device(torch, requested="auto"):
-    if requested == "cpu":
-        return "cpu", "CPU explicitly selected"
-    try:
-        if not torch.cuda.is_available():
-            raise RuntimeError("PyTorch reports no compatible CUDA device")
-        # Availability alone does not guarantee that this build can execute kernels.
-        probe = torch.ones(1, device="cuda") + 1
-        probe.cpu()
-        torch.cuda.synchronize()
-        return "cuda", f"CUDA: {torch.cuda.get_device_name(0)}"
-    except (RuntimeError, AssertionError) as error:
-        if requested == "cuda":
-            raise RuntimeError(f"Requested CUDA device is unusable: {error}") from error
-        return "cpu", f"CPU fallback: {error}"

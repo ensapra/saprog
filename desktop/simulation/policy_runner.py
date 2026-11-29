@@ -72,7 +72,7 @@ class PolicyRunner(QObject):
         self.torque = int(torque)
         self.token = self.manager.request_topic("/saprog/joint_states", "sensor_msgs/msg/JointState",
                                                 package="saprog_dynamixel", executable="dynamixel_control_node")
-        self.owner, self.started = owner, time.monotonic()
+        self.owner, self.started = owner, self._now()
         self.last_control = -float("inf")
         self.feedback, self.stamp, self.used_stamp = None, None, None
         self.previous_q = self.previous_target = None
@@ -124,6 +124,20 @@ class PolicyRunner(QObject):
         if self.owner == owner:
             self.stop()
 
+    def _now(self):
+        """Clock for the feedback watchdog.
+
+        Hardware feedback must arrive in wall-clock time. The simulation runs on
+        the GUI thread, so a GUI stall also stops simulated time and the robot
+        cannot move unsupervised; measuring staleness in simulated seconds there
+        keeps a busy GUI (renderer rebuilds, background-window timer throttling)
+        from tripping the 0.25 s watchdog.
+        """
+        backend = getattr(self.manager, "backend", self.manager)
+        if getattr(backend, "engine", None) is not None and hasattr(backend, "clock"):
+            return float(backend.clock())
+        return time.monotonic()
+
     def observe(self, topic, message):
         if self.owner is None:
             return
@@ -146,7 +160,7 @@ class PolicyRunner(QObject):
                     self.heading = quaternion_heading(orientation)
                 if not np.isfinite(value).all():
                     raise ValueError("Invalid IMU sample")
-                self.imu[topic] = (value, time.monotonic(), stamp)
+                self.imu[topic] = (value, self._now(), stamp)
             except (ValueError, KeyError, TypeError):
                 self.stop("Policy stopped: invalid IMU feedback")
             return
@@ -163,7 +177,7 @@ class PolicyRunner(QObject):
             q = np.array([values[s] for s in SERVOS])
             if not np.isfinite(q).all():
                 raise ValueError("Non-finite feedback")
-            self.feedback, self.stamp, self.received = q, stamp, time.monotonic()
+            self.feedback, self.stamp, self.received = q, stamp, self._now()
         except (ValueError, KeyError, TypeError):
             self.stop("Policy stopped: incomplete or invalid feedback")
 
@@ -183,11 +197,11 @@ class PolicyRunner(QObject):
         backend = getattr(self.manager, "backend", self.manager)
         if getattr(backend, "paused", False):
             # Suspension must not consume wall-clock startup/transport deadlines.
-            self.received = self.started = self.sent = time.monotonic()
+            self.received = self.started = self.sent = self._now()
             for topic, (value, _received, stamp) in self.imu.items():
                 self.imu[topic] = (value, self.received, stamp)
             return
-        now = time.monotonic()
+        now = self._now()
         if self.feedback is None:
             if now-self.started > 3:
                 self.stop("Policy stopped: no complete fresh feedback")

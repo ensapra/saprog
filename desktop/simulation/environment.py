@@ -59,6 +59,16 @@ STILL_POSE_WEIGHT = 1.
 STILL_POSE_SCALE = .005  # rad^2: ~0.07 rad RMS pose error scores 1/e
 STILLNESS_WEIGHT = 1.
 STILLNESS_SCALE = .05  # (rad/s)^2: ~0.22 rad/s RMS joint speed scores 1/e
+# The narrow term is ~0 for any policy that is already shaking (a trained
+# policy vibrated at 1.4 rad/s RMS while scoring nothing either way), so a
+# broad term rewards every reduction in joint speed from there down.
+STILLNESS_BROAD_WEIGHT = .5
+STILLNESS_BROAD_SCALE = 1.  # (rad/s)^2: ~1 rad/s RMS scores 1/e
+# The stand curriculum stage counts an episode as standing when the body ends
+# within this horizontal distance of where the standstill began. Path length
+# (the old 2 cm test) also counted in-place jiggle: a calm randomized stand
+# summed ~29 mm of it while its net drift was 7 mm median, 16 mm worst.
+STAND_DRIFT_LIMIT = .04
 WINDOW_SECONDS = 1.
 NEAR_FALL_WEIGHT = 2.
 HEIGHT_WEIGHT = .5
@@ -108,6 +118,16 @@ SAG_WEIGHT = 1.
 SAG_SCALE = .04  # m below the stand for the full sag cost (capped there)
 BASE_TILT_WEIGHT = .6  # per rad of body tilt
 KNEE_CONTACT_WEIGHT = .25  # per lower leg resting its knee end on the floor
+# Heading hold for commands without yaw (straight lines and standstill). The
+# stand settles twisted (one diagonal carried 59% of the weight), so the
+# open-loop trot turned up to 178 deg in 10 s; progress along the start heading
+# and the yaw-rate tracking term barely noticed (10 deg of heading error costs
+# 1.5% of progress). The cost grows linearly with the angle to the heading held
+# since the command began, and sideways velocity is costed as a fraction of
+# the commanded speed so the heading cannot be held by crabbing.
+HEADING_WEIGHT = 1.
+HEADING_SCALE = .5  # rad (~29 deg) for the full heading cost (capped there)
+LATERAL_WEIGHT = .5
 # Each lower leg is one convex collision hull running from the knee joint
 # (link origin) to the toe at about y = -0.112 m in the link frame. Contacts
 # near the toe are feet; the rest are the knee end resting on the floor.
@@ -146,6 +166,27 @@ def stability_terms(height, nominal_height, tilt, vertical_rate, angular_acceler
                + VERTICAL_RATE_WEIGHT*abs(vertical_rate)
                + ANGULAR_ACCEL_WEIGHT*float(np.linalg.norm(angular_acceleration)))
     return penalty, near_fall
+
+
+def heading_hold_terms(command, body_command, velocity, heading_drift):
+    """Return (cost, heading error rad, sideways speed m/s) for a no-yaw command.
+
+    `body_command` is the command re-aimed at the held heading in the current
+    body frame and `velocity` the body-frame velocity; `heading_drift` is the
+    current yaw minus the held heading. Yaw commands curve on purpose and cost 0.
+    """
+    command = np.asarray(command, dtype=float)
+    if abs(command[2]) > MOVEMENT_EPS:
+        return 0., 0., 0.
+    error = float((heading_drift + np.pi) % (2*np.pi) - np.pi)
+    cost = HEADING_WEIGHT*min(1., abs(error)/HEADING_SCALE)
+    lateral = 0.
+    target_speed = float(np.linalg.norm(command[:2]))
+    if target_speed > MOVEMENT_EPS:
+        direction = np.asarray(body_command[:2], dtype=float)/target_speed
+        lateral = float(direction[0]*velocity[1] - direction[1]*velocity[0])
+        cost += LATERAL_WEIGHT*min(1., abs(lateral)/max(target_speed, .05))
+    return cost, error, lateral
 
 
 def base_stability_cost(height, nominal_height, tilt, knee_count):
@@ -495,6 +536,7 @@ class WalkingEnv(gym.Env):
         self.direction_command.resolve(self.command, np.arctan2(rotation[1, 0], rotation[0, 0]))
         self.progress_sum = self.expected_sum = 0.
         self.drift_sum = 0.
+        self.standstill_origin = self.sim.data.body("base").xpos[:2].copy()
         self.command_delivery = []
         self.episode_gait = []
         self.segment_progress = self.segment_expected = 0.
@@ -600,6 +642,9 @@ class WalkingEnv(gym.Env):
             self.command, np.arctan2(rotation[1, 0], rotation[0, 0]))
         velocity = rotation.T @ ((body.xpos-before)/PERIOD)
         yaw_speed = self.sim.data.qvel[5]
+        heading_cost, heading_error, lateral_speed = heading_hold_terms(
+            self.command, body_command, velocity,
+            np.arctan2(rotation[1, 0], rotation[0, 0]) - self.direction_command.heading)
         tracking = np.exp(-np.sum((velocity[:2]-body_command[:2])**2)
                           / max(.025, .5*np.linalg.norm(self.command[:2]))**2
                           -(yaw_speed-self.command[2])**2/.2**2)
@@ -663,7 +708,8 @@ class WalkingEnv(gym.Env):
             pose_error = float(np.mean(np.square(self.sim.positions - self.sim.initial)))
             task = (tracking + .5*gait_score
                     + STILL_POSE_WEIGHT*float(np.exp(-pose_error/STILL_POSE_SCALE))
-                    + STILLNESS_WEIGHT*float(np.exp(-joint_speed/STILLNESS_SCALE)))
+                    + STILLNESS_WEIGHT*float(np.exp(-joint_speed/STILLNESS_SCALE))
+                    + STILLNESS_BROAD_WEIGHT*float(np.exp(-joint_speed/STILLNESS_BROAD_SCALE)))
         smoothness = (ACTION_RATE_WEIGHT*min(4., float(np.mean(np.square(action_change))))
                       + ACTION_JERK_WEIGHT*min(16., float(np.mean(np.square(action_jerk))))
                       + JOINT_SPEED_WEIGHT*min(10., joint_speed)
@@ -676,7 +722,7 @@ class WalkingEnv(gym.Env):
         costs = (.02*float(np.mean(np.square(np.clip(action, -1, 1)))) + smoothness
                  + min(.2, slip_penalty) + min(.2, stand_penalty)
                  + min(STABILITY_CAP, STABILITY_WEIGHT*stability_penalty)
-                 + base_cost)
+                 + base_cost + heading_cost)
         reward = float(np.clip(ALIVE_REWARD + task + .2*posture - costs,
                                REWARD_FLOOR, REWARD_CEILING))
         if fallen:
@@ -729,6 +775,8 @@ class WalkingEnv(gym.Env):
             "near_fall": near_fall, "gait_score": gait_score,
             "base_sag": sag, "knee_contacts": int(sum(knees.values())),
             "base_stability_cost": base_cost,
+            "heading_error": heading_error, "lateral_speed": lateral_speed,
+            "heading_cost": heading_cost,
             "gait_percent": round(100*gait_details["diagonal_coherence"]),
             "cadence_hz": gait_details["measured_cadence_hz"],
             "target_cadence_hz": cadence, "gait_phase": self.gait_phase,
@@ -751,9 +799,11 @@ class WalkingEnv(gym.Env):
         self.previous_target = targets
         self.steps += 1
         if (fallen or truncated) and not self.fixed_command:
+            standstill_drift_net = float(np.linalg.norm(
+                self.sim.data.body("base").xpos[:2] - self.standstill_origin))
             self.command_sampler.record_outcome(
                 not fallen, (float(np.mean(self.command_delivery)) if self.command_delivery
-                             else float(self.drift_sum <= .02)),
+                             else float(standstill_drift_net <= STAND_DRIFT_LIMIT)),
                 float(np.mean(self.episode_gait)) if self.episode_gait else 0.)
         metrics["curriculum_stage"] = self.command_sampler.stage
         return obs, reward, bool(fallen), truncated, metrics
@@ -766,6 +816,8 @@ class WalkingEnv(gym.Env):
         if np.array_equal(command, self.command):
             return self.last_observation
         self.command = command.copy()
+        # A new standstill stretch measures its drift from here.
+        self.standstill_origin = self.sim.data.body("base").xpos[:2].copy()
         rotation = self.sim.data.body("base").xmat.reshape(3, 3)
         self.command_world = world_command(command, rotation)
         self.direction_command.resolve(command, np.arctan2(rotation[1, 0], rotation[0, 0]))

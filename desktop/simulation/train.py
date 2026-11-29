@@ -12,6 +12,7 @@ from .training import (
     DEFAULT_TRAINING_SPEEDS,
     MOTION_GROUPS,
     SPEED_LEVELS,
+    curriculum_summary,
     training_checkpoint_path,
     training_commands,
 )
@@ -19,12 +20,24 @@ from .training_runtime import COLLAPSE_EVALUATIONS
 
 PROGRESS_PREFIX = "SAPROG_TRAINING_PROGRESS "
 HIDDEN_LAYERS = [128, 128]
-# Initial exploration std ~0.37 of the action range (~0.13 rad per joint). The
-# earlier ~0.6 (~0.21 rad) alone toppled most moving-command episodes, so early
-# rollouts were dominated by falls. The survival offset already makes standing
-# still a poor substitute for progress, and the entropy bonus keeps std from
-# collapsing, so the narrower start no longer risks a stand-still optimum.
-LOG_STD_INIT = -1.
+# Exploration is state-dependent (gSDE): the noise is a function of the policy's
+# features with weights resampled every SDE_SAMPLE_FREQ control steps, so it is
+# smooth in time instead of independent per step. Independent per-step noise of
+# 0.37 (the previous setting) toppled a calm stand in 10/10 randomized episodes
+# and shook it ~0.3 m across the floor even at 0.1; the policy learned to vibrate
+# to survive it and the stand curriculum never opened. With gSDE this initial
+# log std gives ~0.05 action noise (~0.018 rad per joint), measured at reset.
+# The stiff knee (knee_solref 0.005) passes servo jitter straight to the body:
+# smooth noise of 0.05-0.07 kept a randomized stand upright 24/24, 0.10 only
+# 16/24. The noise scale is learned, so PPO can widen it where that pays.
+LOG_STD_INIT = -4.4
+USE_SDE = True
+SDE_SAMPLE_FREQ = 4  # control steps (0.2 s) between noise resamples
+# With noise this small, a slight shift of the action mean is a large change in
+# likelihood, so 10 unchecked PPO epochs per batch moved the policy far past what
+# the data supported: a 150k-step run fell from 98% to 8% fall-free while its
+# return halved. Stop each batch's epochs once the policy has moved this far.
+TARGET_KL = .02
 ENTROPY_COEFFICIENT = .005
 ROLLOUT_STEPS = 512  # per worker; 4 workers give 2048 transitions per update
 
@@ -64,7 +77,6 @@ def argument_parser():
     parser.add_argument("--steps", type=int, default=None,
                         help="explicit bounded mode: additional transitions (default: run until stopped)")
     parser.add_argument("--workers", type=int, default=0, help="CPU rollout workers; 0 selects automatically")
-    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--worker-timeout", type=float, default=120)
     parser.add_argument("--checkpoint-steps", type=int, default=10000)
     parser.add_argument("--checkpoint-seconds", type=float, default=60)
@@ -91,7 +103,7 @@ def argument_parser():
 
 
 def main(argv=None):
-    from .resources import limit_cpu_threads, select_device, worker_count
+    from .resources import limit_cpu_threads, worker_count
     from .training_runtime import (
         StopRequest,
         TrainingSession,
@@ -137,9 +149,8 @@ def main(argv=None):
         if args.resume and args.output.is_file() and Policy(args.output).document["schema_version"] < 3:
             parser.error("legacy policy lacks balance/history inputs; choose a new output path "
                          "and start without --resume")
-        device, reason = select_device(torch, args.device)
-        print(f"Device={device}; workers={workers}; CPU simulation; {reason}. "
-              "Small PPO networks may be faster with --device cpu; compare steps/s.", flush=True)
+        # This small MLP trains faster on CPU than with GPU transfer overhead.
+        print(f"Device=cpu; workers={workers}; CPU simulation.", flush=True)
         options = dict(profile=bounds_profile(args.bounds) if args.bounds else None,
                        motions=args.motions, speed_levels=args.speed_levels,
                        forward_speed=args.forward_speed, side_speed=args.side_speed,
@@ -154,7 +165,7 @@ def main(argv=None):
                    RolloutEnvs([factory] * workers, timeout=args.worker_timeout))
             env.seed(args.seed)
             if args.resume and checkpoint.is_file():
-                agent = PPO.load(checkpoint, env=env, device=device)
+                agent = PPO.load(checkpoint, env=env, device="cpu")
                 states = getattr(agent, "saprog_curriculum", None)
                 if states:
                     for index in range(workers):
@@ -167,8 +178,9 @@ def main(argv=None):
                 if args.resume:
                     # A warm start must reuse the saved actor's layer widths.
                     hidden = [len(bias) for _, bias in Policy(args.output).layers[:2]]
-                agent = PPO("MlpPolicy", env, seed=args.seed, device=device, n_steps=ROLLOUT_STEPS,
+                agent = PPO("MlpPolicy", env, seed=args.seed, device="cpu", n_steps=ROLLOUT_STEPS,
                             batch_size=128, ent_coef=ENTROPY_COEFFICIENT, verbose=0,
+                            use_sde=USE_SDE, sde_sample_freq=SDE_SAMPLE_FREQ, target_kl=TARGET_KL,
                             policy_kwargs={"net_arch": {"pi": hidden, "vf": hidden},
                                            "log_std_init": LOG_STD_INIT})
                 if args.resume:
@@ -197,10 +209,12 @@ def main(argv=None):
                     "completed": completed, "total": total, "phase": phase,
                     "lifetime_steps": agent.num_timesteps, "elapsed_seconds": round(elapsed, 1),
                     "steps_per_second": round(completed/max(elapsed, .001), 1),
-                    "device": device, "workers": workers, "best_return": session.state["best_score"],
+                    "workers": workers, "best_return": session.state["best_score"],
                     "best_selection": session.state.get("best_selection_score"),
                     "curriculum": [CURRICULUM_STAGES[state["stage"]]
                                    for state in getattr(agent, "saprog_curriculum", [])],
+                    "curriculum_summary": curriculum_summary(
+                        getattr(agent, "saprog_curriculum", [])),
                 }), flush=True)
 
             class TrainingCallback(BaseCallback):

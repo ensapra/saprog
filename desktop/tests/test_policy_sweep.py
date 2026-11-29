@@ -160,3 +160,33 @@ class SweepTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InterruptedDirectionTests(unittest.TestCase):
+    def test_runner_stopping_mid_direction_moves_the_sweep_on(self):
+        manager, _engine, _body = SweepTests().manager_fixture()
+        with patch("simulation.policy_sweep.PolicyRunner") as runner_cls, \
+                patch("simulation.policy_sweep.Policy") as policy_cls:
+            policy_cls.return_value.document = {
+                "training_commands": [[.1, 0., 0.], [0., .05, 0.], [0., 0., .4]]}
+            sweep = PolicySweep(manager)
+            runner = runner_cls.return_value
+            sweep.start("simulation-sweep", "policy.json", seconds=10.)
+            self.assertEqual(sweep.index, 0)
+            # Our own stop/start while switching directions is not an interruption.
+            runner.owner = None
+            sweep.switching = True
+            sweep._runner_status("Policy stopped")
+            self.assertEqual(sweep.index, 0)
+            sweep.switching = False
+            # A runner that stops itself mid-direction must not hang the sweep.
+            sweep._runner_status("Policy stopped: stale feedback or command timeout")
+            self.assertEqual(sweep.rows[0]["state"], "interrupted")
+            self.assertIn("stale feedback", sweep.rows[0]["interrupted"])
+            self.assertEqual(sweep.index, 1)
+            self.assertEqual(runner.start.call_args.kwargs["command"], (0., .05, 0.))
+            # While the runner owns a direction, its status messages change nothing.
+            runner.owner = "simulation-sweep"
+            sweep._runner_status("Policy waiting for fresh feedback")
+            self.assertEqual(sweep.index, 1)
+            sweep.stop()

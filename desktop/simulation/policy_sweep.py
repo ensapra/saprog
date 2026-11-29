@@ -36,7 +36,9 @@ class PolicySweep(QObject):
         self.manager = manager
         self.runner = PolicyRunner(manager, self)
         self.runner.status_changed.connect(self.status.emit)
+        self.runner.status_changed.connect(self._runner_status)
         self.manager.position_published.connect(self._published)
+        self.switching = False
         self.active = False
         self.owner = None
         self.commands = []
@@ -72,7 +74,29 @@ class PolicySweep(QObject):
         self.owner = None
         self.runner.stop()
 
+    def _runner_status(self, message):
+        # The sweep advances only on the runner's published commands, so a runner
+        # that stops itself mid-direction (watchdog, invalid feedback, limits)
+        # would otherwise leave the sweep waiting forever on that direction.
+        if not self.active or self.switching or self.runner.owner is not None:
+            return
+        if self.index >= len(self.rows):
+            return
+        self.rows[self.index]["state"] = "interrupted"
+        self.rows[self.index]["interrupted"] = message
+        self.status.emit(f"Direction {self.index+1}/{len(self.commands)} interrupted "
+                         f"({message}); continuing with the next one")
+        self.index += 1
+        self._begin()
+
     def _begin(self):
+        self.switching = True
+        try:
+            self._begin_direction()
+        finally:
+            self.switching = False
+
+    def _begin_direction(self):
         if self.index >= len(self.commands):
             self.active = False
             self.runner.stop()

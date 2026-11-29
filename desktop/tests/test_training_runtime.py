@@ -17,7 +17,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from simulation.resources import limit_cpu_threads, select_device, worker_count
+from simulation.resources import limit_cpu_threads, worker_count
 from simulation.train import argument_parser
 from simulation.training_runtime import (
     BODY_OSCILLATION_GATE,
@@ -55,27 +55,6 @@ class ResourceTests(unittest.TestCase):
                     worker_count(cpus+1)
                 with self.assertRaises(ValueError):
                     worker_count(-1)
-
-    def test_cpu_fallback_and_explicit_cuda_failure(self):
-        torch = Mock()
-        torch.cuda.is_available.return_value = False
-        self.assertEqual(select_device(torch)[0], "cpu")
-        self.assertIn("fallback", select_device(torch)[1])
-        with self.assertRaisesRegex(RuntimeError, "Requested CUDA"):
-            select_device(torch, "cuda")
-        torch.cuda.is_available.reset_mock()
-        self.assertEqual(select_device(torch, "cpu")[0], "cpu")
-        torch.cuda.is_available.assert_not_called()
-
-    def test_cuda_probe_catches_incompatible_build(self):
-        torch = Mock()
-        torch.cuda.is_available.return_value = True
-        torch.ones.side_effect = RuntimeError("no kernel image available")
-        self.assertIn("no kernel image", select_device(torch)[1])
-        torch.ones.side_effect = None
-        torch.ones.return_value = MagicMock()
-        self.assertEqual(select_device(torch)[0], "cuda")
-        torch.cuda.synchronize.assert_called_once()
 
     def test_worker_library_threads_are_limited(self):
         with patch.dict(os.environ, {"OMP_NUM_THREADS": "32"}):
@@ -464,7 +443,7 @@ class SpawnIntegrationTests(unittest.TestCase):
             stop = Path(folder)/"stop"
             environment = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
             base = [sys.executable, "-m", "simulation.train", "--output", str(output),
-                    "--device", "cpu", "--checkpoint-steps", "512", "--eval-steps", "1024",
+                    "--checkpoint-steps", "512", "--eval-steps", "1024",
                     "--eval-episodes", "1", "--motions", "forward_backward",
                     "--speed-levels", "fast", "--stop-file", str(stop)]
             result = subprocess.run(base + ["--workers", "2", "--steps", "2048"],

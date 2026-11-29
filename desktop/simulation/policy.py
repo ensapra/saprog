@@ -36,14 +36,21 @@ GAIT_PRIOR_LIFT = (0., .288, .187)
 # Per-leg (x1, x2, x3) offsets per metre of fore/aft toe travel with no lift.
 # Positive moves the foot toward the robot's front (+x, where the front legs are).
 GAIT_PRIOR_STRIDE = (0., -2.09, 2.34)
-# Toe travel either side of the hip. Turning in place strides near this limit
-# every step: at 20-25 mm the taller stand tipped over while turning (up to
-# 4/6 falls), at 15 mm it never fell in any direction. The policy adds stride
-# on top for faster walking.
+# Per-leg (x1, x2, x3) offsets per metre of sideways toe travel toward the
+# robot's left (+y), for the right legs then the left legs (the hips mirror).
+# Same Jacobian; checked at +/-15 mm: 15 mm sideways, <1 mm along x or z.
+GAIT_PRIOR_LATERAL = ((-5.71, 2.71, 1.76), (5.71, -2.51, -1.63))
+# Largest toe travel either side of the hip for any leg. Turning in place
+# strides near this limit every step: at 20-25 mm the taller stand tipped over
+# while turning (up to 4/6 falls), at 15 mm it never fell in any direction.
+# When a command asks for more, every leg's stride shrinks by the same factor,
+# so walking while turning keeps its curve instead of saturating into a
+# straight line. The policy adds stride on top for faster walking.
 GAIT_PRIOR_MAX_STRIDE = .015
-# Lateral distance from the body centre to the feet, used to turn by striding
-# the left and right sides at different speeds.
-GAIT_PRIOR_HALF_WIDTH = .108
+# Body-frame (x, y) of each foot relative to the centre of the four toes at the
+# NOMINAL stand (toes at x +36.5 / -146.5 mm, y +-98 mm), in SERVOS leg order.
+# A body twist (vx, vy, wz) moves each foot at (vx - wz*y, vy + wz*x).
+GAIT_PRIOR_FOOT_OFFSETS = ((.0915, -.098), (-.0915, -.098), (.0915, .098), (-.0915, .098))
 # Constant stance correction applied to every leg while moving (never at
 # standstill, whose reward scores the pose against the initial stand).
 # The x3 servos run at reduced torque and lag their targets under load, so
@@ -59,11 +66,11 @@ GAIT_PRIOR_HALF_WIDTH = .108
 #   during swing multiplies the per-step joint change past the slew limit.
 GAIT_PRIOR_STANCE_OFFSET = 0.
 GAIT_PRIOR_STANCE_PUSH = (1., .5, 1., .5)
-GAIT_PRIOR_VERSION = 5
+GAIT_PRIOR_VERSION = 6
 # Leg order follows SERVOS: front_right, back_right, front_left, back_left.
 # The front_right/back_left pair stands while sin(phase) >= 0.
 _GAIT_PRIOR_PAIR = np.array([1., -1., -1., 1.])
-_GAIT_PRIOR_SIDE = np.array([-1., -1., 1., 1.])  # body-frame y sign of each leg
+_GAIT_PRIOR_LEFT = np.array([False, False, True, True])
 # Commands enter the network normalized to about ±1 at the default training
 # limits. Raw m/s (±0.1) is too small next to joint inputs for the policy to
 # tell forward from backward.
@@ -198,15 +205,25 @@ def gait_prior(phase, command):
         return np.zeros(12)
     # Each pair swings during the half-cycle in which it is not expected to stand.
     lift = np.maximum(0., -_GAIT_PRIOR_PAIR*np.sin(phase))
-    # Stride in the commanded direction: feet travel forward while swinging and
-    # backward while standing, so the stance pushes the body the requested way.
-    # A positive (counter-clockwise) turn strides the right side faster.
+    # Stride along each foot's commanded travel: feet move with the body while
+    # swinging and against it while standing, so the stance pushes the body the
+    # requested way. A counter-clockwise turn moves the right feet forward and
+    # the left feet back, the front feet left and the back feet right.
     frequency = gait_frequency(command)
-    leg_speed = command[0] - _GAIT_PRIOR_SIDE*GAIT_PRIOR_HALF_WIDTH*command[2]
-    stride = np.clip(leg_speed/(2*frequency), -GAIT_PRIOR_MAX_STRIDE, GAIT_PRIOR_MAX_STRIDE)
-    reach = stride*_GAIT_PRIOR_PAIR*np.cos(phase)
+    feet = np.asarray(GAIT_PRIOR_FOOT_OFFSETS)
+    foot_velocity = np.column_stack((command[0] - command[2]*feet[:, 1],
+                                     command[1] + command[2]*feet[:, 0]))
+    stride = foot_velocity/(2*frequency)
+    largest = float(np.max(np.linalg.norm(stride, axis=1)))
+    if largest > GAIT_PRIOR_MAX_STRIDE:
+        stride *= GAIT_PRIOR_MAX_STRIDE/largest
+    reach = stride*(_GAIT_PRIOR_PAIR*np.cos(phase))[:, None]
+    right, left = (np.asarray(vector) for vector in GAIT_PRIOR_LATERAL)
+    lateral = np.concatenate([reach[leg, 1]*(left if _GAIT_PRIOR_LEFT[leg] else right)
+                              for leg in range(4)])
     return (np.kron(lift, np.asarray(GAIT_PRIOR_LIFT))
-            + np.kron(reach, np.asarray(GAIT_PRIOR_STRIDE))
+            + np.kron(reach[:, 0], np.asarray(GAIT_PRIOR_STRIDE))
+            + lateral
             + gait_prior_stance())
 
 
@@ -219,7 +236,8 @@ def gait_prior_stance():
 def gait_prior_contract():
     return {"version": GAIT_PRIOR_VERSION, "lift": list(GAIT_PRIOR_LIFT),
             "stride": list(GAIT_PRIOR_STRIDE), "max_stride": GAIT_PRIOR_MAX_STRIDE,
-            "half_width": GAIT_PRIOR_HALF_WIDTH,
+            "lateral": [list(vector) for vector in GAIT_PRIOR_LATERAL],
+            "foot_offsets": [list(offset) for offset in GAIT_PRIOR_FOOT_OFFSETS],
             "stance_offset": GAIT_PRIOR_STANCE_OFFSET,
             "stance_push": list(GAIT_PRIOR_STANCE_PUSH)}
 
