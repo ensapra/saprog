@@ -28,6 +28,7 @@ class SimulationManager(QObject):
     torque_release_requested = Signal()
     updated = Signal(object)
     lifecycle_changed = Signal()
+    control_boundary = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -42,6 +43,7 @@ class SimulationManager(QObject):
         self.timer.timeout.connect(self.tick)
         self._last = time.monotonic()
         self._remaining = 0.
+        self._generation = 0
         self._display = 0.
 
     @property
@@ -68,6 +70,7 @@ class SimulationManager(QObject):
         self.feedback()
 
     def stop(self):
+        self._generation += 1
         self.torque_release_requested.emit()
         self.cancel_commands(list(self._commands))
         self.timer.stop()
@@ -80,6 +83,7 @@ class SimulationManager(QObject):
         self.require_engine()
         if drop_height is not None and not .2 <= drop_height <= 2:
             raise ValueError("Drop height must be between 0.2 and 2 metres")
+        self._generation += 1
         self.torque_release_requested.emit()
         self.cancel_commands(list(self._commands))
         if grounded:
@@ -95,7 +99,10 @@ class SimulationManager(QObject):
             self.engine.model.qpos0[address+2] = drop_height
             self.engine.data.qpos[address+2] = drop_height
             self.engine.mj.mj_forward(self.engine.model, self.engine.data)
-        self.engine.enabled.fill(False)
+        # Grounded policy resets retain the torque-supported servo state used
+        # during training; ordinary resets and drops remain torque-free.
+        if not grounded or drop_height is not None:
+            self.engine.enabled.fill(False)
         self.paused = False
         self._last, self._remaining = time.monotonic(), 0.
         self.lifecycle_changed.emit()
@@ -169,32 +176,53 @@ class SimulationManager(QObject):
             "header": header, "_ros_received_at_ns": stamp,
             "quaternion": dict(zip(("w", "x", "y", "z"), quaternion.tolist()))})
         self.updated.emit(self.engine.metrics())
+        self.control_boundary.emit()
+
+    def _apply_commands(self):
+        generation = self._generation
+        for command_id in list(self._commands):
+            command = self._commands.pop(command_id, None)
+            if command is None:
+                continue
+            callback, position = command
+            try:
+                callback()
+                if position:
+                    self.position_published.emit(command_id, round(self.clock()*1e9))
+                if self._generation != generation:
+                    return
+                self.command_result.emit(command_id, True, "Simulated command applied")
+            except (ValueError, RuntimeError) as error:
+                self.command_result.emit(command_id, False, str(error))
 
     def tick(self):
         now = time.monotonic()
         elapsed, self._last = min(now-self._last, .1), now
         if self.engine is None or self.paused:
             return
+        generation = self._generation
         try:
-            for command_id in list(self._commands):
-                command = self._commands.pop(command_id, None)
-                if command is None:
-                    continue
-                callback, position = command
-                try:
-                    callback()
-                    if position:
-                        self.position_published.emit(command_id, round(self.clock()*1e9))
-                    self.command_result.emit(command_id, True, "Simulated command applied")
-                except (ValueError, RuntimeError) as error:
-                    self.command_result.emit(command_id, False, str(error))
+            self._apply_commands()
+            if self._generation != generation:
+                return
             self._remaining += elapsed * self.rate
             dt = self.engine.model.opt.timestep
-            count = min(100, int(self._remaining/dt))
-            self.engine.step(count)
-            self._remaining -= count*dt
-            if self.clock()-self._feedback_time >= PERIOD-1e-8:
-                self.feedback()
+            budget = min(100, int((self._remaining+1e-10)/dt))
+            while budget:
+                until_feedback = max(1, round((self._feedback_time + PERIOD-self.clock())/dt))
+                count = min(budget, until_feedback)
+                self.engine.step(count)
+                self._remaining -= count*dt
+                budget -= count
+                if self.clock()-self._feedback_time >= PERIOD-dt/2:
+                    self.feedback()
+                    if self._generation != generation:
+                        return
+                    # Policy inference runs on the boundary signal. Apply its
+                    # command before advancing any remaining simulation time.
+                    self._apply_commands()
+                    if self._generation != generation:
+                        return
             self._display += elapsed
             if self._display >= 1/30:
                 self._display = 0.
@@ -264,6 +292,7 @@ class ControlRouter(QObject):
     position_published = Signal(str, object)
     torque_release_requested = Signal()
     target_changed = Signal(str)
+    control_boundary = Signal()
 
     def __init__(self, hardware, simulation):
         super().__init__(hardware)
@@ -271,6 +300,8 @@ class ControlRouter(QObject):
         self.backend = simulation
         self.tokens = {}
         self._servo_limits_service = RoutedLimits(self)
+        simulation.control_boundary.connect(
+            lambda: self.control_boundary.emit() if self.backend is simulation else None)
         for backend in (hardware, simulation):
             for name in ("message_received", "status_changed", "command_result",
                          "position_published", "torque_release_requested"):

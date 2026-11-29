@@ -164,6 +164,12 @@ seeds per command. Progress is divided by the distance requested for the **full
 10-second episode**, including time lost to an early fall. Turning commands also
 report signed yaw progress against the full requested rotation; ignoring yaw
 fails the turning gate. Standstill drift is evaluated only for zero commands.
+Each evaluation also runs command sequences without resetting between segments:
+reverse and stop on every enabled axis, change direction, and enter/exit a turn.
+Each segment lasts three seconds. Tracking must settle within one second, hold
+for at least 0.25 seconds, and remain within tolerance for at least 80% of the
+remaining segment. Moving segments require 50–150% signed progress; stopping
+must cover no more than 0.02 m. All scenarios and seeds must pass without falls.
 
 Checkpoint selection ranks policies that pass all acceptance gates first, then
 fall-free percentage, then bounded progress, gait and standing quality. A one
@@ -173,9 +179,19 @@ A file marked "best" can still be an unsuccessful candidate: inspect its `gates`
 
 `deployment_gates()` requires complete coverage, 70% aggregate translation
 progress, at least 50% progress in every translation and turning direction,
-95% fall-free episodes, at most 0.02 m standstill drift, 60% diagonal gait
-coherence, at most 0.03 m/s foot slip, and at most 0.3 body oscillation. Reports
-persist the individual gates and their combined `pass` result. Passing these
+95% fall-free episodes in every command, at most 0.02 m standstill drift, and,
+in every moving command, 60% diagonal gait coherence, at most 0.03 m/s foot slip,
+and at most 0.3 body oscillation. After a two-second gait startup allowance,
+mean duty-cycle error must be at most 0.2 and mean relative cadence error at most
+35% of the target. Missing measurements fail acceptance. The gates
+also require each probe's mean translation velocity error to be at most
+the greater of 0.025 m/s or half the requested translation speed, and mean yaw
+rate error to be at most the greater of 0.1 rad/s or half the requested yaw rate.
+Translation and yaw progress for each nonzero command must also stay at or below
+150% of the requested rate, including for very slow commands.
+For translation probes, mean absolute sideways velocity must stay within half
+the requested translation speed. Opposite drift samples cannot cancel.
+Reports persist the individual gates and their combined `pass` result. Passing these
 checks is a simulation measurement, not hardware certification.
 
 The rollout curriculum starts with standing, then forward motion (or the first
@@ -192,6 +208,9 @@ Policy episodes start from a cached, settled nominal stand with ground contact
 and zero velocity. The height reference is this grounded stand, rather than an
 airborne spawn. The interactive **Reset / drop** control retains its torque-free
 drop behavior; **Test all directions** uses the grounded policy reset.
+Grounded policy resets settle from the same 0.16 m spawn height used in
+training, regardless of the interactive drop height. The sweep sends its first
+policy action at reset time and retains the supported servo state.
 
 The reward is bounded and positive for every surviving step. Healthy command
 tracking, delivered directional progress, and alternating diagonal footfalls
@@ -199,14 +218,25 @@ pay more than remaining stationary; a fall gives -5 and ends the episode.
 This removes the incentive to avoid a stream of negative rewards by collapsing.
 Tracking tolerances scale with requested speed. Height, tilt, vertical motion,
 angular acceleration, action changes, speed error and slip reduce the score.
-Completed command segments and fixed-command episodes add positive bonuses for
-net progress. Pure translation is judged along its initial world direction;
-translation combined with turning is judged in the moving body frame.
+Movement rewards use signed translation/yaw delivery and a one-second rolling
+progress window. Tracking and gait bonuses require sustained delivered movement;
+reversals reduce progress credit. Completed command segments and fixed-command
+episodes add signed progress bonuses, including deductions for backwards travel,
+while retaining a positive survival floor. Zero-net oscillation cannot earn the
+same locomotion reward as sustained travel.
+Pure translation is judged along its initial world direction. Training and
+execution both use IMU heading to rotate this intent into the robot's current
+body frame before presenting it to the policy. A changed command establishes a
+new heading; translation combined with turning remains body-relative so its path
+curves. The observation contract records these semantics and rejects old actors
+that expect uncorrected commands.
 
 Gait scoring checks floor contact only, target diagonal stance/swing phases,
 swing clearance, and duty cycle over a rolling two-second contact history.
 Static diagonal support cannot count as a trot: measured coherence requires
-actual changes between the diagonal support pairs. Foot slip uses velocity at
+actual changes between the diagonal support pairs in the preceding two seconds.
+Coherence directly contributes to the reward, and old alternations expire if
+stepping stops. Foot slip uses velocity at
 actual contact points, so rotating a lower-leg mesh about a planted toe does not
 count as sliding. Reported cadence measures diagonal-pair transitions; the
 target clock frequency is logged separately. The clock runs from 0.8 to 1.4 Hz
@@ -221,7 +251,8 @@ reset padding, and clock update order.
 **Start a fresh run at the default `policies/walk-v3.json` path.** New runs refuse
 to overwrite existing outputs. Schema 1/2 policies remain available for legacy
 inference, but cannot initialize the new balance/history actor. Evaluation
-protocol version 4 and the task-source fingerprint prevent resuming incompatible
+protocol version 8, the heading-corrected observation contract, and the task-source
+fingerprint prevent resuming incompatible
 checkpoints. Existing `walk.json` artifacts are not migrated or overwritten.
 
 Artifacts for an output named `walk.json` are:
@@ -512,7 +543,7 @@ and the shared gait clock. Qt tests cover pause, reset, existing sequence replay
 destination switching, cancellation, absence of hardware startup, the eleven
 per-direction table columns and gait status text. RL checks cover Gymnasium
 compatibility, reward signs, two-second segment progress, curriculum stages, gait
-metric aggregation, acceptance gates, evaluation version 4, live preview and
+metric aggregation, acceptance gates, evaluation version 8, live preview and
 manual sweeps, stale-feedback stops and checkpoint recovery.
 
 The official evaluation and the full live preview deliberately keep **all 55

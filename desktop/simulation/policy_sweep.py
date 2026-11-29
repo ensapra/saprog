@@ -99,6 +99,7 @@ class PolicySweep(QObject):
         self.gait_phase = 0.
         self.last_diagonal = None
         self.alternations = 0
+        self.alternation_times = deque()
         velocity = np.asarray(engine.data.qvel, dtype=float)
         self.previous_angular_rate = velocity[3:5].copy() if velocity.size >= 5 else np.zeros(2)
         self.stats = {"returns": [0.], "falls": 0, "episodes": 1, "steps": 0,
@@ -113,6 +114,9 @@ class PolicySweep(QObject):
         self.status.emit(f"Testing direction {self.index+1}/{len(self.commands)}: "
                          f"({command[0]:.3f}, {command[1]:.3f}, {command[2]:.3f})")
         self.progress.emit(self.rows)
+        # Reset feedback preceded subscription. Publish the reset state again so
+        # the runner queues its first action before any physics is advanced.
+        self.manager.feedback()
 
     def _published(self, command_id, _stamp):
         if not self.active or command_id != self.runner.pending:
@@ -153,7 +157,12 @@ class PolicySweep(QObject):
                                    None)
                 if active_pair is not None:
                     if self.last_diagonal is not None and self.last_diagonal != active_pair:
-                        self.alternations += 1
+                        self.alternation_times.append(now)
+                    self.last_diagonal = active_pair
+                while self.alternation_times and self.alternation_times[0] <= now-2.:
+                    self.alternation_times.popleft()
+                self.alternations = len(self.alternation_times)
+                if not self.alternation_times:
                     self.last_diagonal = active_pair
                 _score, _penalty, details = gait_pattern_terms(
                     contacts, positions, self.gait_positions, len(self.contact_window),
@@ -173,7 +182,7 @@ class PolicySweep(QObject):
                 self.previous_angular_rate = angular_rate.copy()
                 self.stats["gait_sum"] += details["diagonal_coherence"]
                 self.stats["slip_sum"] += details["foot_slip"]
-                self.stats["cadence_sum"] += self.alternations/(2*max(dt, now-self.started))
+                self.stats["cadence_sum"] += self.alternations/(2*min(2., max(dt, now-self.started)))
                 self.stats["oscillation_sum"] += oscillation
                 self.stats["duty_sum"] += details["duty_error"]
                 self.stats["gait_steps"] += 1

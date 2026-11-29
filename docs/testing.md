@@ -17,6 +17,7 @@ controllers and ROS endpoints; ROS and physical devices are not required.
 | --- | --- |
 | [test_controller.py](../desktop/tests/test_controller.py) | Input discovery, mappings, sequence ownership, timing, torque release and publication readiness |
 | [test_policy_control.py](../desktop/tests/test_policy_control.py) | Continuous training coverage, axis mapping, radial deadzones, diagonal bounds, trigger ranges, live command updates, neutral/stop/rearm, metadata compatibility and saved settings |
+| [test_training_readiness.py](../desktop/tests/test_training_readiness.py) | Heading correction, zero-net oscillation, recent gait cadence, per-direction acceptance, and stop/reverse/turn transitions without physics resets |
 | [test_player.py](../desktop/tests/test_player.py) | Snapshot load/save, movement commands, Puppet Mode and limit refresh |
 | [test_servo_limits.py](../desktop/tests/test_servo_limits.py) | Shared read-only live reports, refresh deduplication, failure invalidation, consumer updates and bridge routing |
 | [test_timeline_editor.py](../desktop/tests/test_timeline_editor.py) | Document migration, references, edits, atomic saves and window close handling |

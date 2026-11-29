@@ -10,6 +10,7 @@ from .actuator import MAX_REGISTER, NO_LOAD_SPEED, SPEED_UNIT, torque_capacity
 from .model import JOINTS, SERVOS, URDF, bounds_profile, build_model, configuration_signature
 
 NOMINAL = np.array([0. if s.endswith("1") else .55 for s in SERVOS])
+POLICY_SPAWN_HEIGHT = .16
 
 
 class Simulation:
@@ -105,6 +106,13 @@ class Simulation:
         """
         self.reset()
         if not hasattr(self, "_standing_qpos"):
+            # Interactive drop height is configurable, but policy training
+            # always settles from the same free-body starting height.
+            joint_id = self.mj.mj_name2id(
+                self.model, self.mj.mjtObj.mjOBJ_JOINT, "floating_base")
+            if joint_id >= 0:
+                self.data.qpos[self.model.jnt_qposadr[joint_id]+2] = POLICY_SPAWN_HEIGHT
+                self.mj.mj_forward(self.model, self.data)
             self.step(round(1. / self.model.opt.timestep))
             metrics = self.metrics()
             if metrics["height"] < .065 or metrics["tilt"] > .35:

@@ -30,6 +30,42 @@ POLICY_COMMANDS = {
 }
 
 
+def quaternion_heading(quaternion):
+    """Yaw of a ROS x/y/z/w quaternion, in the aligned base frame."""
+    q = np.asarray(quaternion, dtype=float)
+    if q.shape != (4,) or not np.isfinite(q).all() or np.linalg.norm(q) < 1e-6:
+        raise ValueError("Invalid IMU orientation quaternion")
+    x, y, z, w = q / np.linalg.norm(q)
+    return float(np.arctan2(2*(w*z+x*y), 1-2*(y*y+z*z)))
+
+
+class DirectionCommand:
+    """Expose a fixed straight-line heading as a current body-frame command.
+
+    A changed command establishes a new heading. Combined translation/yaw stays
+    body-relative so its path curves. No unobservable heading memory is required
+    inside the policy network; the aligned IMU supplies it to this controller.
+    """
+
+    def __init__(self):
+        self.command = None
+        self.heading = 0.
+
+    def resolve(self, command, heading):
+        command = np.asarray(command, dtype=float)
+        if command.shape != (3,) or not np.isfinite(command).all() or not np.isfinite(heading):
+            raise ValueError("Direction command requires finite velocity and heading")
+        if self.command is None or not np.array_equal(command, self.command):
+            self.command = command.copy()
+            self.heading = float(heading)
+        result = command.copy()
+        if abs(command[2]) <= 1e-3:
+            angle = self.heading-heading
+            c, s = np.cos(angle), np.sin(angle)
+            result[:2] = (c*command[0]-s*command[1], s*command[0]+c*command[1])
+        return result
+
+
 def projected_gravity(quaternion):
     """World down in body coordinates; quaternion is ROS x/y/z/w order.
 
@@ -221,6 +257,7 @@ class Policy:
 def observation_contract():
     return {"history_length": HISTORY_LENGTH, "frame_size": FRAME_SIZE,
             "imu_frame": "base_aligned", "angular_velocity_scale": 5.,
+            "command_frame": "heading_corrected_straight_body_turn",
             "cadence": [GAIT_BASE_HZ, GAIT_SPEED_GAIN, GAIT_YAW_GAIN, GAIT_MAX_HZ]}
 
 

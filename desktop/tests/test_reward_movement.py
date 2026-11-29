@@ -73,7 +73,7 @@ class CommandSuccessTests(unittest.TestCase):
 
     def test_backward_progress_is_penalized_more_than_forward_is_rewarded(self):
         self.assertEqual(weighted_progress(.5), .5)
-        self.assertEqual(weighted_progress(-.5), -1.)
+        self.assertEqual(weighted_progress(-.5), -4.)
 
 
 class DirectionalProgressTests(unittest.TestCase):
@@ -359,7 +359,8 @@ class RewardSignTests(unittest.TestCase):
 
         sustained = final_bonus([step] * env.command_segment_steps)
         oscillating = final_bonus([step, -step] * (env.command_segment_steps//2))
-        self.assertAlmostEqual(sustained, SEGMENT_PROGRESS_WEIGHT)
+        # The settled base has a small yaw; the world projection preserves it.
+        self.assertAlmostEqual(sustained, SEGMENT_PROGRESS_WEIGHT, places=3)
         self.assertEqual(oscillating, 0.)
         env.close()
 

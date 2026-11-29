@@ -26,8 +26,14 @@ def command_tracking(data, command, before, dt=PERIOD, command_world=None):
     velocity = rotation.T @ (displacement / dt)
     yaw_speed = data.qvel[5]
     command = np.asarray(command, dtype=float)
+    body_command = command.copy()
+    if command_world is not None and abs(command[2]) <= MOVEMENT_EPS:
+        yaw = np.arctan2(rotation[1, 0], rotation[0, 0])
+        c, s = np.cos(yaw), np.sin(yaw)
+        x, y = command_world
+        body_command[:2] = (c*x+s*y, -s*x+c*y)
     tracking = math.exp(
-        -float(np.sum((velocity[:2] - command[:2])**2))
+        -float(np.sum((velocity[:2] - body_command[:2])**2))
         / max(.025, .5*np.linalg.norm(command[:2]))**2
         - float((yaw_speed - command[2])**2) / TRACKING_YAW_SCALE)
     progress, expected = progress_from_step(command, rotation, displacement,

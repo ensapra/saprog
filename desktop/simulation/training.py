@@ -142,18 +142,23 @@ class CommandSampler:
             command = [0., 0., 0.]
             command[axis] = self.limits[axis]*factor
             return tuple(command)
+        # Intermediate stages may use lower bands, but never exceed the
+        # maximum selected for the exported policy and evaluation probes.
+        maximum = max(SPEED_FACTORS[level] for level in self.speed_levels)
+        intermediate = tuple(level for level in ("slow", "medium")
+                             if SPEED_FACTORS[level] <= maximum)
         if self.stage == 2 and any(self.limits[:2]):
             if rng.random() < .15 or not any(self.limits[:2]):
                 return (0., 0., 0.)
-            x, y = self._translation(rng, ("slow", "medium"))
+            x, y = self._translation(rng, intermediate)
             return (x, y, 0.)
         if self.stage < 4:
             if rng.random() < .1:
                 return (0., 0., 0.)
             if self.limits[2] and rng.random() < .25:
                 return (0., 0., self.limits[2]*self.factor(
-                    rng, ("slow", "medium"))*rng.choice((-1, 1)))
-            return self._full_sample(rng, ("slow", "medium"))
+                    rng, intermediate)*rng.choice((-1, 1)))
+            return self._full_sample(rng, intermediate)
         return self._full_sample(rng)
 
     def sample(self, rng):

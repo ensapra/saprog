@@ -11,12 +11,14 @@ from .model import SERVOS
 from .policy import (
     PERIOD,
     POLICY_SPEED,
+    DirectionCommand,
     ObservationHistory,
     Policy,
     action_targets,
     advance_gait_phase,
     observation,
     projected_gravity,
+    quaternion_heading,
 )
 
 
@@ -43,6 +45,8 @@ class PolicyRunner(QObject):
             manager.command_result.connect(self.result)
             manager.position_published.connect(self.published)
             manager.torque_release_requested.connect(self.stop)
+            if hasattr(manager, "control_boundary"):
+                manager.control_boundary.connect(self.tick)
 
     def start(self, owner, path, *, command=(.1, 0., 0.), command_key=None, torque=400):
         self.stop()
@@ -72,6 +76,8 @@ class PolicyRunner(QObject):
         self.previous_q = self.previous_target = None
         self.previous_action = np.zeros(12)
         self.gait_phase = 0.
+        self.direction_command = DirectionCommand()
+        self.heading = 0.
         self.history = ObservationHistory()
         self.imu = {}
         if self.policy.document["schema_version"] >= 3:
@@ -133,7 +139,9 @@ class PolicyRunner(QObject):
                     value = np.array([vector[key] for key in ("x", "y", "z")], dtype=float)
                 else:
                     quaternion = message["quaternion"]
-                    value = projected_gravity([quaternion[key] for key in ("x", "y", "z", "w")])
+                    orientation = [quaternion[key] for key in ("x", "y", "z", "w")]
+                    value = projected_gravity(orientation)
+                    self.heading = quaternion_heading(orientation)
                 if not np.isfinite(value).all():
                     raise ValueError("Invalid IMU sample")
                 self.imu[topic] = (value, time.monotonic(), stamp)
@@ -213,7 +221,9 @@ class PolicyRunner(QObject):
             if phased:
                 kwargs = ({"gravity": self.imu[IMU_ORIENTATION.topic][0],
                            "angular_velocity": self.imu[IMU_RAW.topic][0]} if balance else {})
-                obs = observation(q, self.previous_q, self.previous_action, self.command,
+                command = (self.direction_command.resolve(self.command, self.heading)
+                           if balance else self.command)
+                obs = observation(q, self.previous_q, self.previous_action, command,
                                   dt, phase=self.gait_phase, **kwargs)
                 if balance:
                     obs = self.history.append(obs)

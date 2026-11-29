@@ -12,6 +12,7 @@ from .policy import (
     OBSERVATION_SIZE,
     PERIOD,
     POLICY_SPEED,
+    DirectionCommand,
     ObservationHistory,
     action_targets,
     advance_gait_phase,
@@ -32,7 +33,7 @@ MOVEMENT_EPS = 1e-3
 TERMINAL_PROGRESS_WEIGHT = 2.
 SEGMENT_PROGRESS_WEIGHT = 1.5
 COMMAND_SEGMENT_SECONDS = 2.
-NEGATIVE_PROGRESS_WEIGHT = 2.
+NEGATIVE_PROGRESS_WEIGHT = 8.
 WINDOW_SECONDS = 1.
 NEAR_FALL_WEIGHT = 2.
 HEIGHT_WEIGHT = .5
@@ -144,7 +145,9 @@ def world_command(command, rotation=None):
     if rotation is None:
         return command[:2].copy()
     rotation = np.asarray(rotation, dtype=float).reshape(3, 3)
-    return rotation[:2, :2] @ command[:2]
+    yaw = np.arctan2(rotation[1, 0], rotation[0, 0])
+    c, s = np.cos(yaw), np.sin(yaw)
+    return np.array([c*command[0]-s*command[1], s*command[0]+c*command[1]])
 
 
 def directional_progress(command, displacement, dt=PERIOD):
@@ -238,7 +241,7 @@ def foot_contact_speeds(sim, geometries):
 
 def gait_pattern_terms(contacts, positions, previous_positions, steps, target_speed,
                        dt=PERIOD, *, contact_counts=None, phase=0., alternations=0,
-                       contact_speeds=None):
+                       contact_speeds=None, ground_height=0.):
     """Score real footfall patterns: diagonal support, swing, duty and slip."""
     legs = tuple(contacts)
     if not legs:
@@ -263,24 +266,27 @@ def gait_pattern_terms(contacts, positions, previous_positions, steps, target_sp
     pair_coherence = 0. if not support else float(np.clip(
         .5*(abs(diagonal_a-diagonal_b)/2.) + .5*pair_balance, 0., 1.))
     support_score = 1. - min(1., abs(support-2)/2.)
-    lowest = min(float(np.asarray(positions.get(leg, np.zeros(3)))[2]) for leg in legs)
-    swing = [float(np.asarray(positions[leg])[2]) for leg in legs
-             if not touching[leg] and leg in positions]
-    clearance = (float(np.mean([ramp(height-lowest, .01, .06) for height in swing]))
+    desired_a = np.sin(phase) >= 0.
+    expected = {leg: (desired_a if leg in DIAGONAL_PAIRS[0] else not desired_a)
+                for leg in legs}
+    # Score only the phase-selected swing pair, measured above the actual
+    # ground plane. Comparing feet with the lowest foot lets a bobbing body
+    # manufacture apparent clearance without a consistent lift trajectory.
+    swing = [float(np.asarray(positions[leg])[2]) - ground_height for leg in legs
+             if not touching[leg] and not expected[leg] and leg in positions]
+    clearance = (float(np.mean([ramp(height, .01, .06) for height in swing]))
                  if swing else 0.)
     # Counts and steps refer to the same rolling window, including this sample.
     counts = contact_counts if contact_counts is not None else touching
     duty_error = float(np.mean([abs(counts[leg]/max(1, steps) - DUTY_TARGET)
                                 for leg in legs]))
     duty_score = 1. - min(1., duty_error/(1.-DUTY_TARGET))
-    desired_a = np.sin(phase) >= 0.
-    expected = {leg: (desired_a if leg in DIAGONAL_PAIRS[0] else not desired_a)
-                for leg in legs}
     phase_match = float(np.mean([touching[leg] == expected[leg] for leg in legs]))
     # Static diagonal support cannot pass as a trot. Two switches establish
     # that both diagonal pairs have actually taken a stance.
     coherence = pair_coherence * min(1., alternations/2.) * phase_match
-    score = (.15*support_score + .5*phase_match + .2*clearance + .15*duty_score)
+    score = (.1*support_score + .2*phase_match + .4*coherence
+             + .15*clearance + .15*duty_score)
     slip = (float(np.mean([np.linalg.norm((np.asarray(positions[leg])
                                            - np.asarray(previous_positions[leg]))[:2])/dt
                            for leg in legs if touching[leg] and leg in positions
@@ -343,6 +349,8 @@ class WalkingEnv(gym.Env):
         self.fixed_command = "command" in (options or {})
         rotation = self.sim.data.body("base").xmat.reshape(3, 3)
         self.command_world = world_command(self.command, rotation)
+        self.direction_command = DirectionCommand()
+        self.direction_command.resolve(self.command, np.arctan2(rotation[1, 0], rotation[0, 0]))
         self.progress_sum = self.expected_sum = 0.
         self.drift_sum = 0.
         self.command_delivery = []
@@ -355,6 +363,7 @@ class WalkingEnv(gym.Env):
         self.contact_window = deque(maxlen=max(1, round(2./PERIOD)))
         self.last_diagonal = None
         self.alternations = 0
+        self.alternation_times = deque()
         self.previous_foot_positions = self._foot_positions()
         self.previous_q = self.sim.positions.copy()
         self.observed_positions = self.previous_q + self.np_random.normal(
@@ -389,14 +398,21 @@ class WalkingEnv(gym.Env):
                             and all(not contacts[leg] for leg in LEGS if leg not in pair)), None)
         if active_pair is not None:
             if self.last_diagonal is not None and self.last_diagonal != active_pair:
-                self.alternations += 1
+                self.alternation_times.append((self.steps+1)*PERIOD)
+            self.last_diagonal = active_pair
+        now = (self.steps+1)*PERIOD
+        while self.alternation_times and self.alternation_times[0] <= now-2.:
+            self.alternation_times.popleft()
+        self.alternations = len(self.alternation_times)
+        if not self.alternation_times:
             self.last_diagonal = active_pair
         score, penalty, details = gait_pattern_terms(
             contacts, positions, self.previous_foot_positions, len(self.contact_window), target_speed,
             contact_counts=self.contact_counts, phase=self.gait_phase,
             alternations=self.alternations,
-            contact_speeds=foot_contact_speeds(self.sim, self.foot_geoms))
-        details["measured_cadence_hz"] = self.alternations/(2*max(PERIOD, (self.steps+1)*PERIOD))
+            contact_speeds=foot_contact_speeds(self.sim, self.foot_geoms),
+            ground_height=float(self.sim.data.geom_xpos[self.sim.floor_id, 2]))
+        details["measured_cadence_hz"] = self.alternations/(2*len(self.contact_window)*PERIOD)
         self.previous_foot_positions = positions
         return score, penalty, details
 
@@ -411,7 +427,10 @@ class WalkingEnv(gym.Env):
                 gravity /= np.linalg.norm(gravity)
                 angular_velocity += self.np_random.normal(0., .02, 3)
             kwargs.update(gravity=gravity, angular_velocity=angular_velocity)
-        frame = observation(q, previous_q, action, self.command, **kwargs)
+        rotation = self.sim.data.body("base").xmat.reshape(3, 3)
+        command = self.direction_command.resolve(
+            self.command, np.arctan2(rotation[1, 0], rotation[0, 0]))
+        frame = observation(q, previous_q, action, command, **kwargs)
         return self.history.append(frame) if self.policy_version >= 3 else frame
 
     def _observe(self, action):
@@ -445,12 +464,14 @@ class WalkingEnv(gym.Env):
         self.sim.step(self.substeps)
         body = self.sim.data.body("base")
         rotation = body.xmat.reshape(3, 3)
+        body_command = self.direction_command.resolve(
+            self.command, np.arctan2(rotation[1, 0], rotation[0, 0]))
         velocity = rotation.T @ ((body.xpos-before)/PERIOD)
         yaw_speed = self.sim.data.qvel[5]
-        tracking = np.exp(-np.sum((velocity[:2]-self.command[:2])**2)
+        tracking = np.exp(-np.sum((velocity[:2]-body_command[:2])**2)
                           / max(.025, .5*np.linalg.norm(self.command[:2]))**2
                           -(yaw_speed-self.command[2])**2/.2**2)
-        deficit = movement_deficit(self.command, velocity, yaw_speed)
+        deficit = movement_deficit(body_command, velocity, yaw_speed)
         target_speed = float(np.linalg.norm(self.command[:2]))
         translating = target_speed > MOVEMENT_EPS
         moving = translating or abs(self.command[2]) > MOVEMENT_EPS
@@ -461,13 +482,18 @@ class WalkingEnv(gym.Env):
         self.expected_sum += expected
         self.segment_progress += progress
         self.segment_expected += expected
-        progress_ratio = float(np.clip(progress/expected, -1., 1.)) if expected > 0 else 0.
+        raw_progress_ratio = progress/expected if expected > 0 else 0.
+        progress_ratio = float(np.clip(raw_progress_ratio, -1., 1.))
+        delivered = [raw_progress_ratio] if translating else []
+        if abs(self.command[2]) > MOVEMENT_EPS:
+            delivered.append(float(yaw_speed/self.command[2]))
+        raw_delivery = min(delivered) if delivered else 0.
+        delivered_ratio = float(np.clip(raw_delivery, -1., 1.))
         if moving:
-            self.progress_window.append(progress_ratio)
-        window_ratio = float(np.mean(self.progress_window)) if self.progress_window else 0.
-        success = command_success_gate(progress_ratio, translating)
-        if not translating and moving:
-            success = command_success_gate(yaw_speed/self.command[2])
+            self.progress_window.append(raw_delivery)
+        # Pad startup with zero credit: a single favorable sample is not sustained travel.
+        window_ratio = float(np.clip(sum(self.progress_window)/self.window_length, -1., 1.))
+        success = command_success_gate(window_ratio, moving)
         speed_error = speed_error_ratio(self.command, velocity)
         truncated = self.steps + 1 >= self.max_steps
         metrics = self.sim.metrics()
@@ -482,10 +508,7 @@ class WalkingEnv(gym.Env):
         gait_score, slip_penalty, gait_details = self._gait_terms(
             max(target_speed, .1*abs(self.command[2])))
         if moving:
-            delivered = [progress_ratio] if translating else []
-            if abs(self.command[2]) > MOVEMENT_EPS:
-                delivered.append(float(np.clip(yaw_speed/self.command[2], -1., 1.)))
-            self.command_delivery.append(min(delivered))
+            self.command_delivery.append(delivered_ratio)
             self.episode_gait.append(gait_details["diagonal_coherence"])
         cadence = gait_frequency(self.command, legacy=self.policy_version == 2)
         body_oscillation = float(np.clip(
@@ -494,21 +517,27 @@ class WalkingEnv(gym.Env):
             self.command, self.sim.positions, self.sim.initial)
         action_change = np.asarray(action)-self.previous_action
         action_jerk = action_change-(self.previous_action-self.previous_previous_action)
-        progress_term = weighted_progress(progress_ratio)
+        progress_term = weighted_progress(delivered_ratio)
         window_term = weighted_progress(window_ratio)
-        # Bounded positive rewards remove the incentive to terminate an expensive
-        # stream of penalties. Healthy commanded walking pays much more than
-        # standing, while every surviving step remains worth collecting.
+        # Keep survival valuable, but let a moving command produce negative
+        # reward when the robot ignores or reverses it. A positive reward floor
+        # lets a stationary policy collect reward forever without locomoting.
         health = float(np.exp(-min(20., stability_penalty + metrics["tilt"]**2)))
-        task = (1.5*tracking + 1.5*success + .25*progress_term
-                + .25*window_term + GAIT_WEIGHT*gait_score) if moving else (
+        # The strongest possible tracking/gait bonus is smaller than the debit
+        # for a matching reversal. Leave enough survival margin that clipping
+        # cannot erase the reverse half of a slow back-and-forth cycle.
+        task = (.8*progress_term + 1.2*window_term
+                + success*(.7*tracking + GAIT_WEIGHT*gait_score)) if moving else (
                     1.5*tracking + .5*gait_score)
         costs = (.05*float(np.mean(np.square(np.clip(action, -1, 1))))
                  + .08*min(4., float(np.mean(np.square(action_change))))
                  + .04*min(16., float(np.mean(np.square(action_jerk))))
                  + min(.2, slip_penalty) + .1*min(2., speed_error)
-                 + .1*deficit + min(.2, stand_penalty))
-        reward = float(np.clip(.2 + health*(.4 + task + .2*posture) - costs, .02, 5.))
+                 # A policy that survives by standing still under a movement
+                 # command must score worse than one that delivers the command.
+                 + .5*deficit + min(.2, stand_penalty))
+        reward = float(np.clip(.2 + health*(.5 + task + .2*posture) - costs,
+                               -FALL_PENALTY, 9.))
         if fallen:
             reward = -FALL_PENALTY
         # A completed command segment must make net progress before the command
@@ -521,22 +550,36 @@ class WalkingEnv(gym.Env):
                 self.segment_progress/self.segment_expected, -1., 1.))
             segment_bonus = SEGMENT_PROGRESS_WEIGHT*weighted_progress(segment_ratio)
         if not fallen:
-            reward += max(0., segment_bonus)
+            reward = float(np.clip(reward + segment_bonus, -FALL_PENALTY, 9.))
         if segment_boundary or truncated:
             self.segment_progress = self.segment_expected = 0.
         # A completed fixed-command episode must finish where it was going, not
         # merely show good instantaneous velocity on the final step.
         if truncated and not fallen and self.fixed_command and self.expected_sum > 0:
             net_ratio = float(np.clip(self.progress_sum/self.expected_sum, -1., 1.))
-            reward += TERMINAL_PROGRESS_WEIGHT*max(0., net_ratio)
+            reward = float(np.clip(
+                reward + TERMINAL_PROGRESS_WEIGHT*weighted_progress(net_ratio),
+                -FALL_PENALTY, 9.))
         drift = standstill_drift(self.command, world_displacement)
         self.drift_sum += drift
+        # Match progress: fixed world heading for pure translation, body frame
+        # for a command whose intended path curves while turning.
+        cross_track = 0.
+        if translating:
+            heading = self.command[:2] if abs(self.command[2]) > MOVEMENT_EPS else self.command_world
+            travel = velocity[:2] if abs(self.command[2]) > MOVEMENT_EPS else world_displacement[:2]/PERIOD
+            heading_norm = float(np.linalg.norm(heading))
+            if heading_norm > 0.:
+                cross_track = float((heading[0]*travel[1]-heading[1]*travel[0])/heading_norm)
         metrics.update({
             "progress": progress, "expected_progress": expected,
             "yaw_progress": float(np.sign(self.command[2])*yaw_speed*PERIOD),
             "progress_ratio": progress_ratio, "net_progress": self.progress_sum,
             "expected_total": self.expected_sum, "target_speed": target_speed,
             "body_speed": float(np.linalg.norm(velocity[:2])),
+            "translation_velocity_error": float(np.linalg.norm(velocity[:2]-body_command[:2])),
+            "cross_track_velocity": cross_track,
+            "yaw_velocity_error": float(abs(yaw_speed-self.command[2])),
             "standstill_drift": drift,
             "near_fall": near_fall, "gait_score": gait_score,
             "gait_percent": round(100*gait_details["diagonal_coherence"]),
@@ -546,13 +589,12 @@ class WalkingEnv(gym.Env):
             "segment_progress_bonus": segment_bonus,
             **gait_details,
         })
-        # Teach transitions and neutral commands within an episode as well.
-        if not self.fixed_command and segment_boundary:
-            self.command = np.asarray(self.command_sampler.sample(self.np_random))
-            self.command_world = world_command(self.command, rotation)
-            self.progress_window.clear()
+        # The elapsed interval was executed with the current command.
         self.gait_phase = advance_gait_phase(self.gait_phase, self.command,
                                              legacy=self.policy_version == 2)
+        # Teach transitions and neutral commands within an episode as well.
+        if not self.fixed_command and segment_boundary:
+            self.set_command(self.command_sampler.sample(self.np_random), refresh_observation=False)
         obs = self._observe(action)
         metrics["gait_phase"] = self.gait_phase
         self.previous_q = self.sim.positions.copy()
@@ -568,6 +610,31 @@ class WalkingEnv(gym.Env):
                 float(np.mean(self.episode_gait)) if self.episode_gait else 0.)
         metrics["curriculum_stage"] = self.command_sampler.stage
         return obs, reward, bool(fallen), truncated, metrics
+
+    def set_command(self, command, *, refresh_observation=True):
+        """Change intent without resetting physics, policy history, or gait phase."""
+        command = np.asarray(command, dtype=float)
+        if command.shape != (3,) or not np.isfinite(command).all():
+            raise ValueError("Expected a finite three-axis command")
+        if np.array_equal(command, self.command):
+            return self.last_observation
+        self.command = command.copy()
+        rotation = self.sim.data.body("base").xmat.reshape(3, 3)
+        self.command_world = world_command(command, rotation)
+        self.direction_command.resolve(command, np.arctan2(rotation[1, 0], rotation[0, 0]))
+        self.progress_window.clear()
+        self.segment_progress = self.segment_expected = 0.
+        self.contact_window.clear()
+        self.alternation_times.clear()
+        self.last_diagonal = None
+        # Update the current frame, preserving the preceding history samples.
+        if refresh_observation:
+            if self.policy_version >= 3:
+                self.history.frames[-1][36:39] = command
+                self.last_observation = np.concatenate(self.history.frames)
+            else:
+                self.last_observation[36:39] = command
+        return self.last_observation
 
     def get_curriculum_state(self):
         return self.command_sampler.state()

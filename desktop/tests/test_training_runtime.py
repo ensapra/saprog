@@ -40,6 +40,10 @@ from simulation.training_runtime import (
 HAS_RL = all(importlib.util.find_spec(name) for name in
              ("torch", "stable_baselines3", "mujoco"))
 
+HEALTHY_GAIT = {"gait_percent": 90, "foot_slip": 0., "body_oscillation": 0.,
+                "fall_free_percent": 100, "duty_error": 0., "cadence_error_fraction": 0.}
+HEALTHY_TRANSITIONS = {"transitions": [{"pass": True}], "transitions_expected": 1}
+
 
 class ResourceTests(unittest.TestCase):
     def test_worker_default_reserves_cpu_and_caps_fanout(self):
@@ -215,9 +219,12 @@ class EvaluationTests(unittest.TestCase):
 
     def test_evaluation_aggregates_gait_metrics_from_moving_commands(self):
         gait_info = {"diagonal_coherence": .8, "foot_slip": .012,
-                     "cadence_hz": 2.1, "body_oscillation": .1, "duty_error": .05}
+                     "cadence_hz": 1., "target_cadence_hz": 1.,
+                     "body_oscillation": .1, "duty_error": .05}
         moving = {**gait_info, "progress": .005, "expected_progress": .005,
-                  "body_speed": .1, "target_speed": .1, "standstill_drift": 0.}
+                  "body_speed": .1, "target_speed": .1, "standstill_drift": 0.,
+                  "translation_velocity_error": .012, "yaw_velocity_error": .03,
+                  "cross_track_velocity": -.004}
         standing = {"progress": 0., "expected_progress": 0., "body_speed": 0.,
                     "target_speed": 0., "standstill_drift": .001}
         stepping = iter([("observation", 1., False, True, moving),
@@ -227,28 +234,38 @@ class EvaluationTests(unittest.TestCase):
         env.step = Mock(side_effect=lambda action: next(stepping))
         agent = Mock()
         agent.predict.return_value = ("action", None)
-        result = evaluate(agent, env, StopRequest(), episodes=1)
+        with patch("simulation.training_runtime.GAIT_WARMUP_SECONDS", 0.):
+            result = evaluate(agent, env, StopRequest(), episodes=1)
         self.assertEqual(result["gait_percent"], 80)
         self.assertAlmostEqual(result["foot_slip"], .012)
-        self.assertAlmostEqual(result["cadence_hz"], 2.1)
+        self.assertAlmostEqual(result["cadence_hz"], 1.)
         self.assertAlmostEqual(result["body_oscillation"], .1)
         self.assertAlmostEqual(result["duty_error"], .05)
+        self.assertAlmostEqual(result["per_command"][0]["translation_velocity_error"], .012)
+        self.assertAlmostEqual(result["per_command"][0]["yaw_velocity_error"], .03)
+        self.assertAlmostEqual(result["per_command"][0]["cross_track_velocity"], .004)
         self.assertEqual(result["per_command"][1]["gait_percent"], None)
         self.assertTrue(result["gates"]["diagonal_gait"])
 
-    def test_evaluation_contract_uses_version_four(self):
+    def test_evaluation_contract_uses_version_eight(self):
         env = SimpleNamespace(commands=((0., 0., 0.),), max_steps=200, randomize=True,
                               sim=SimpleNamespace(bounds=np.zeros((12, 2)),
                                                   initial=np.zeros(12)))
         contract = evaluation_contract(env, 10000, 2)
-        self.assertEqual(contract["evaluation_version"], 4)
+        self.assertEqual(contract["evaluation_version"], 8)
         self.assertEqual(len(contract["task_sha256"]), 64)
         self.assertEqual(contract["episodes_per_command"], 2)
 
     def test_deployment_gates_check_every_acceptance_criterion(self):
         passing = {
+            **HEALTHY_TRANSITIONS,
             "commands_evaluated": 2,
-            "per_command": [{"progress_percent": 80}, {"progress_percent": 60}],
+            "per_command": [{**HEALTHY_GAIT, "command": [.1, 0, 0], "progress_percent": 80,
+                             "translation_velocity_error": .02, "yaw_velocity_error": .01,
+                             "cross_track_velocity": 0.},
+                            {**HEALTHY_GAIT, "command": [-.1, 0, 0], "progress_percent": 60,
+                             "translation_velocity_error": .03, "yaw_velocity_error": .01,
+                             "cross_track_velocity": 0.}],
             "progress_percent": 75, "fall_free_percent": 100,
             "standstill_drift": .001, "gait_percent": 70,
             "foot_slip": .01, "body_oscillation": .1,
@@ -330,9 +347,15 @@ class EvaluationTests(unittest.TestCase):
             session = TrainingSession(
                 agent, None, output, {"evaluation_version": 3, "commands": []})
             session.record_evaluation({
+                **HEALTHY_TRANSITIONS,
                 "mean_return": 10, "progress_percent": 75, "fall_free_percent": 100,
                 "standstill_drift": .001, "commands_evaluated": 2,
-                "per_command": [{"progress_percent": 80}, {"progress_percent": 60}],
+                "per_command": [{**HEALTHY_GAIT, "command": [.1, 0, 0], "progress_percent": 80,
+                                 "translation_velocity_error": .02, "yaw_velocity_error": .01,
+                                 "cross_track_velocity": 0.},
+                                {**HEALTHY_GAIT, "command": [-.1, 0, 0], "progress_percent": 60,
+                                 "translation_velocity_error": .03, "yaw_velocity_error": .01,
+                                 "cross_track_velocity": 0.}],
                 "gait_percent": 70, "foot_slip": .01, "body_oscillation": .1,
             })
             best = json.loads(session.best_metrics.read_text(encoding="utf-8"))
