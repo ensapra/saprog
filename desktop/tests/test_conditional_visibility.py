@@ -139,6 +139,69 @@ class MuJoCoVisibilityTests(unittest.TestCase):
         tab.update_direction_table_state()
         Path(tab.policy_path.text()).parent.rmdir()
 
+    def _rows(self, *commands, running=None):
+        return [{"command": list(command), "tracking_percent": 0, "progress_percent": None,
+                 "net_progress": 0., "standstill_drift": 0., "mean_speed": 0.,
+                 "target_speed": 0., "fall_free_percent": 100,
+                 "state": "running" if index == running else "done"}
+                for index, command in enumerate(commands)]
+
+    def highlighted_rows(self):
+        table = self.tab.direction_table
+        return [index for index in range(table.rowCount())
+                if table.item(index, 0).text().startswith("▶ ")
+                and table.item(index, 0).font().bold()]
+
+    def test_sweep_highlights_running_command_and_clears_when_done(self):
+        from tabs.simulation.mujoco_tab import describe_command
+
+        tab = self.tab
+        commands = ((0., 0., 0.), (.1, 0., 0.), (-.1, 0., 0.))
+        tab._sweep_progress(self._rows(*commands, running=2))
+        self.assertEqual(self.highlighted_rows(), [2])
+        self.assertTrue(tab.direction_table.isEnabled())
+        self.assertFalse(tab.active_command_label.isHidden())
+        self.assertIn("backward 0.100 m/s", tab.active_command_label.text())
+        self.assertIn("3/3", tab.active_command_label.text())
+        tab._sweep_progress(self._rows(*commands, running=1))
+        self.assertEqual(self.highlighted_rows(), [1])
+        tab._sweep_progress(self._rows(*commands))
+        self.assertEqual(self.highlighted_rows(), [])
+        self.assertTrue(tab.active_command_label.isHidden())
+        self.assertEqual(describe_command((0., -.05, .4)), "right 0.050 m/s + turn left 0.40 rad/s")
+        self.assertEqual(describe_command((0., 0., 0.)), "stand still")
+
+    def test_preview_highlight_follows_evaluation_command(self):
+        from types import SimpleNamespace
+
+        tab = self.tab
+        commands = ((.1, 0., 0.), (-.1, 0., 0.))
+        tab.show_direction_rows(self._rows(*commands))
+        tab.live_policy_preview.blockSignals(True)
+        tab.live_policy_preview.setChecked(True)
+        tab.live_policy_preview.blockSignals(False)
+        tab.live_policy_evaluation = SimpleNamespace(commands=commands, command_index=1,
+                                                     episode_index=0, episodes=2)
+        tab._show_preview_command()
+        self.assertEqual(self.highlighted_rows(), [1])
+        self.assertIn("Checkpoint preview · command 2/2, episode 1/2",
+                      tab.active_command_label.text())
+        tab.live_policy_evaluation = None
+        tab.set_live_policy_preview(False)
+        self.assertEqual(self.highlighted_rows(), [])
+        self.assertTrue(tab.active_command_label.isHidden())
+
+    def test_run_policy_banner_names_commands_outside_the_table(self):
+        tab = self.tab
+        tab.show_direction_rows(self._rows((.1, 0., 0.)))
+        tab.set_active_command((.05, 0., 0.), "Running policy in simulation")
+        self.assertEqual(self.highlighted_rows(), [])
+        self.assertIn("not one of the table's probe commands", tab.active_command_label.text())
+        tab.set_active_command((.1, 0., 0.), "Running policy in simulation")
+        self.assertEqual(self.highlighted_rows(), [0])
+        tab.stop_policy()
+        self.assertEqual(self.highlighted_rows(), [])
+
     def test_animation_settings_follow_snapshot_and_sequence_selection(self):
         tab = self.tab
         self.assert_form_row(tab.animation_settings, tab.snapshot_speed, False)

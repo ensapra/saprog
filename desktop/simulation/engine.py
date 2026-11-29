@@ -95,7 +95,15 @@ class Simulation:
                                                   + rng.normal(0., .004, 2))
         self.model.geom_solref[self.floor_id, 0] = (self.default_solref[self.floor_id, 0]
                                                     * rng.uniform(.7, 1.4))
+        # mj_setConst evaluates the model at qpos0 using `data` as scratch, which
+        # overwrites the state. Preserve the grounded stand (and any pose offset)
+        # so randomized episodes do not restart from the airborne model default.
+        qpos, qvel = self.data.qpos.copy(), self.data.qvel.copy()
+        act, time = self.data.act.copy(), self.data.time
         self.mj.mj_setConst(self.model, self.data)
+        self.data.qpos[:], self.data.qvel[:] = qpos, qvel
+        self.data.act[:], self.data.time = act, time
+        self.data.qacc_warmstart[:] = 0.
         self.mj.mj_forward(self.model, self.data)
 
     def reset_grounded(self):

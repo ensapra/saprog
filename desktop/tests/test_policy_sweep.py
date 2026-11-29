@@ -27,7 +27,8 @@ def engine_fixture():
     legs = ("front_right", "back_right", "front_left", "back_left")
     names = [f"{leg}_leg_link_collision_{index}" for index, leg in enumerate(legs)]
     names.append("floor")
-    body = SimpleNamespace(xpos=np.zeros(3), xmat=np.eye(3).ravel())
+    # Base starts at the same stand height that `metrics` reports.
+    body = SimpleNamespace(xpos=np.array([0., 0., .16]), xmat=np.eye(3).ravel())
     data = SimpleNamespace(
         body=lambda name: body, qvel=np.zeros(6),
         geom_xpos=np.tile(np.array([0., 0., .1]), (len(names), 1)),

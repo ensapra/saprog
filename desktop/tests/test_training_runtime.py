@@ -138,6 +138,54 @@ class LifecycleTests(unittest.TestCase):
             train_continuously(agent, session, stop, Mock(), Mock())
         self.assertEqual(session.save.call_count, 4)
 
+    @unittest.skipUnless(HAS_RL, "Optional RL dependencies required")
+    def test_collapse_watchdog_needs_consecutive_immediate_falls(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch("simulation.policy.export_policy"), \
+                patch("simulation.training_runtime.atomic_checkpoint"):
+            agent = SimpleNamespace(num_timesteps=100)
+            session = TrainingSession(agent, None, Path(folder)/"policy.json",
+                                      {"commands": [], "episode_steps": 200})
+            collapsed = {"mean_return": -13, "fall_free_percent": 0, "mean_length": 6.3}
+            # Falling late in the episode is a bad policy, not a collapsed run.
+            session.record_evaluation({**collapsed, "mean_length": 150})
+            session.record_evaluation(collapsed)
+            self.assertIsNone(session.collapse_reason)
+            # One surviving evaluation resets the streak.
+            session.record_evaluation({**collapsed, "fall_free_percent": 10})
+            session.record_evaluation(collapsed)
+            self.assertIsNone(session.collapse_reason)
+            session.record_evaluation(collapsed)
+            self.assertIn("collapsed", session.collapse_reason)
+            disabled = TrainingSession(agent, None, Path(folder)/"other.json",
+                                       {"commands": [], "episode_steps": 200},
+                                       collapse_evaluations=0)
+            for _ in range(3):
+                disabled.record_evaluation(collapsed)
+            self.assertIsNone(disabled.collapse_reason)
+
+    def test_collapsed_run_stops_the_continuous_loop(self):
+        agent = SimpleNamespace(num_timesteps=0, n_steps=2, n_envs=1)
+
+        def learn(**_kwargs):
+            agent.num_timesteps += 2
+
+        agent.learn = learn
+        session = Mock(collapse_reason=None)
+        session.evaluation_due.return_value = True
+        session.checkpoint_due.return_value = False
+        session.state = {"contract": {"seed": 0, "episodes_per_command": 1}}
+
+        def record(_result):
+            session.collapse_reason = "collapsed: test"
+
+        session.record_evaluation.side_effect = record
+        stop = StopRequest()
+        with patch("simulation.training_runtime.evaluate", return_value={}):
+            train_continuously(agent, session, stop, Mock(), Mock())
+        self.assertEqual(stop.reason, "collapsed: test")
+        self.assertEqual(agent.num_timesteps, 2)
+
     def test_failed_atomic_save_preserves_previous_checkpoint(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/"policy.ppo.zip"

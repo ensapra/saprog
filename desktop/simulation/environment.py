@@ -79,11 +79,25 @@ UPRIGHT_WEIGHT = .6
 TILT_PENALTY_WEIGHT = .5
 ROLL_PITCH_RATE_WEIGHT = .05
 # The floor sits below the worst reversal step (PROGRESS_WEIGHT*NEGATIVE_PROGRESS_WEIGHT),
-# so clipping cannot erase the backward half of an in-place oscillation. Falling
-# costs the same, so a policy cannot escape a reversal by falling over.
-FALL_PENALTY = 6.
-REWARD_FLOOR = -FALL_PENALTY
+# so clipping cannot erase the backward half of an in-place oscillation.
+REWARD_FLOOR = -6.
 REWARD_CEILING = 9.
+# Every upright step is then shifted up by the floor, so a surviving step is
+# never negative. The shift is the same for every surviving behaviour, so it
+# leaves all their relative preferences intact; it only guarantees that ending
+# the episode early (forfeiting those steps) and paying the fall penalty is
+# always worse than staying up, however badly the command is being tracked.
+SURVIVAL_OFFSET = -REWARD_FLOOR
+FALL_PENALTY = 10.
+# What counts as a fall. Tilt is the angle between body-up and world-up, so it
+# covers roll, pitch and a full flip alike. Height is the drop of the base
+# origin below the settled stand measured at reset (~0.121 m on the default
+# model). Near-fall shaping ramps in over the band just before each limit.
+STAND_HEIGHT = .121
+FALL_TILT = .6  # rad, ~34 deg
+NEAR_FALL_TILT = .25  # rad, ~14 deg
+FALL_HEIGHT_DROP = .055  # m below the stand (~0.066 m absolute)
+NEAR_FALL_HEIGHT_DROP = .03  # m below the stand (~0.091 m absolute)
 STAND_POSE_WEIGHT = 1.
 
 
@@ -99,9 +113,19 @@ def posture_terms(rotation, tilt, angular_rate, upright_gate=1.):
             - ROLL_PITCH_RATE_WEIGHT*float(angular_rate))
 
 
+def has_fallen(height, tilt, nominal_height=STAND_HEIGHT):
+    """Return whether the body has dropped or tipped past recovery.
+
+    Height is judged as the drop below the settled stand, not an absolute value,
+    so the threshold tracks the actual stance of the model being trained.
+    """
+    return (nominal_height - height > FALL_HEIGHT_DROP) or tilt > FALL_TILT
+
+
 def stability_terms(height, nominal_height, tilt, vertical_rate, angular_acceleration):
     """Return (penalty, near-fall amount) before the hard fall threshold."""
-    near_fall = ramp(tilt, .35, .9) + ramp(.11-height, 0., .045)
+    near_fall = (ramp(tilt, NEAR_FALL_TILT, FALL_TILT)
+                 + ramp(nominal_height-height, NEAR_FALL_HEIGHT_DROP, FALL_HEIGHT_DROP))
     height_error = ((height-nominal_height)/.05)**2
     penalty = (NEAR_FALL_WEIGHT*near_fall + HEIGHT_WEIGHT*height_error
                + VERTICAL_RATE_WEIGHT*abs(vertical_rate)
@@ -537,7 +561,7 @@ class WalkingEnv(gym.Env):
         speed_error = speed_error_ratio(self.command, velocity)
         truncated = self.steps + 1 >= self.max_steps
         metrics = self.sim.metrics()
-        fallen = metrics["height"] < .065 or metrics["tilt"] > .9
+        fallen = has_fallen(metrics["height"], metrics["tilt"], self.nominal_height)
         angular_acceleration = ((self.sim.data.qvel[3:5]-self.previous_angular_rate)/PERIOD)
         stability_penalty, near_fall = stability_terms(
             metrics["height"], self.nominal_height, metrics["tilt"],
@@ -605,6 +629,8 @@ class WalkingEnv(gym.Env):
             reward = float(np.clip(
                 reward + TERMINAL_PROGRESS_WEIGHT*weighted_progress(net_ratio),
                 REWARD_FLOOR, REWARD_CEILING))
+        if not fallen:
+            reward += SURVIVAL_OFFSET
         drift = standstill_drift(self.command, world_displacement)
         self.drift_sum += drift
         # Match progress: fixed world heading for pure translation, body frame

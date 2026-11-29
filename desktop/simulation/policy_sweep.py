@@ -12,6 +12,7 @@ from .environment import (
     foot_geometries,
     foot_positions,
     gait_pattern_terms,
+    has_fallen,
     world_command,
 )
 from .live_policy import command_tracking, summarize_command
@@ -90,6 +91,7 @@ class PolicySweep(QObject):
         rotation = engine.data.body("base").xmat.reshape(3, 3)
         self.command_world = world_command(command, rotation)
         self.before = engine.data.body("base").xpos.copy()
+        self.nominal_height = float(self.before[2])
         self.started = self.last_time = self.last_emit = self.manager.clock()
         self.foot_geoms = foot_geometries(engine) if hasattr(engine, "model") else {}
         self.gait_positions = foot_positions(engine, self.foot_geoms)
@@ -187,7 +189,7 @@ class PolicySweep(QObject):
                 self.stats["duty_sum"] += details["duty_error"]
                 self.stats["gait_steps"] += 1
         metrics = engine.metrics()
-        fallen = metrics["height"] < .065 or metrics["tilt"] > .9
+        fallen = has_fallen(metrics["height"], metrics["tilt"], self.nominal_height)
         self.stats["falls"] += bool(fallen)
         if fallen:
             self.stats["expected_sum"] += target_speed*max(0., self.seconds-(now-self.started))

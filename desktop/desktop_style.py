@@ -74,6 +74,10 @@ def apply_style(app):
             background: {BACKGROUND}; color: {DISABLED}; border-color: {BORDER}; font-weight: normal;
         }}
         QLabel#compactStatus {{ color: {MUTED}; font-size: 9pt; }}
+        QLabel#activeCommand {{
+            background: {ACCENT}; color: {WHITE}; font-weight: bold; padding: 5px 8px;
+            border-left: 4px solid {ACCENT_LIGHT};
+        }}
         QLineEdit, QTextEdit, QPlainTextEdit, QComboBox {{
             background: {PANEL}; color: {FOREGROUND}; border: 2px solid {BORDER};
             border-radius: 0; padding: 5px;

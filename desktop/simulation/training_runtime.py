@@ -421,9 +421,26 @@ def atomic_checkpoint(agent, path):
     temporary.replace(path)
 
 
+# A run has collapsed when evaluation episodes all end in a fall almost at once:
+# the policy has learned to terminate rather than balance, and more steps only
+# make it fall faster. Stop instead of burning hours on a dead run.
+COLLAPSE_EVALUATIONS = 2
+COLLAPSE_LENGTH_FRACTION = .15
+
+
+def collapsed_evaluation(result, episode_steps):
+    """Return whether one evaluation shows every episode falling almost at once."""
+    length = result.get("mean_length")
+    if not episode_steps or length is None:
+        return False
+    return (result.get("fall_free_percent", 100) <= 0
+            and length < COLLAPSE_LENGTH_FRACTION*episode_steps)
+
+
 class TrainingSession:
     def __init__(self, agent, env, output, contract, *, resume=False,
-                 checkpoint_steps=10000, checkpoint_seconds=60, evaluation_steps=25000):
+                 checkpoint_steps=10000, checkpoint_seconds=60, evaluation_steps=25000,
+                 collapse_evaluations=COLLAPSE_EVALUATIONS):
         from .training import training_checkpoint_path
 
         self.agent, self.env, self.output = agent, env, output
@@ -433,7 +450,9 @@ class TrainingSession:
         self.history = output.with_name(output.name + ".evaluations.jsonl")
         self.checkpoint_steps, self.checkpoint_seconds = checkpoint_steps, checkpoint_seconds
         self.evaluation_steps = evaluation_steps
-        old = getattr(agent, "saprog_training_state", None) if resume else None
+        self.collapse_evaluations = collapse_evaluations
+        self.collapse_reason = None
+        old =getattr(agent, "saprog_training_state", None) if resume else None
         if old and old["contract"] != contract:
             raise ValueError("Checkpoint task/evaluation contract changed (commands, reward, model, "
                              "bounds or evaluation protocol). Review it and start a new output run.")
@@ -500,6 +519,15 @@ class TrainingSession:
                 self.state["best_selection_score"] = previous
                 raise
         self.state["last_evaluation"] = self.agent.num_timesteps
+        episode_steps = self.state["contract"].get("episode_steps")
+        streak = (self.state.get("collapsed_evaluations", 0) + 1
+                  if collapsed_evaluation(result, episode_steps) else 0)
+        self.state["collapsed_evaluations"] = streak
+        if self.collapse_evaluations and streak >= self.collapse_evaluations:
+            self.collapse_reason = (
+                f"collapsed: {streak} evaluations in a row fell in every episode within "
+                f"{result['mean_length']:.1f} of {episode_steps} steps; the policy is learning "
+                "to fall. Review the reward/termination and start a new output run")
         with self.history.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps({**result, "new_best": improved}, allow_nan=False) + "\n")
         print("Evaluation " + json.dumps({key: value for key, value in result.items()
@@ -525,6 +553,8 @@ def train_continuously(agent, session, stop, callback, progress, *, steps=None):
                                   episodes=session.state["contract"]["episodes_per_command"],
                                   heartbeat=lambda: progress("evaluating"))
                 session.record_evaluation(result)
+                if session.collapse_reason:
+                    stop.reason = session.collapse_reason
                 session.save()
             progress("training", force=True)
     finally:

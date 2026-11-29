@@ -6,9 +6,11 @@ import time
 import uuid
 from pathlib import Path
 
+import numpy as np
+from desktop_style import ACCENT, WHITE
 from documents.timeline_storage import load_timeline
 from PySide6.QtCore import QProcess, QProcessEnvironment, Qt, QTimer, Signal
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtGui import QColor, QFont, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -57,6 +59,19 @@ TRAINING_PRESETS = {
     "All directions": (MOTION_GROUPS, SPEED_LEVELS, .1),
 }
 CUSTOM_PRESET = "Custom"
+
+
+def describe_command(command):
+    """Plain-language name for a (vx, vy, yaw) command, e.g. 'forward 0.100 m/s'."""
+    vx, vy, yaw = (float(value) for value in command)
+    parts = []
+    if abs(vx) > 1e-6:
+        parts.append(f"{'forward' if vx > 0 else 'backward'} {abs(vx):.3f} m/s")
+    if abs(vy) > 1e-6:
+        parts.append(f"{'left' if vy > 0 else 'right'} {abs(vy):.3f} m/s")
+    if abs(yaw) > 1e-6:
+        parts.append(f"turn {'left' if yaw > 0 else 'right'} {abs(yaw):.2f} rad/s")
+    return " + ".join(parts) or "stand still"
 
 
 class SimulationPreview(QLabel):
@@ -111,9 +126,11 @@ class MuJoCoTab(QWidget):
         self.playback = ControllerPlayback(self.manager, ROOT / "snapshots", self, clock=self.manager.clock)
         self.policy = PolicyRunner(self.manager, self)
         self.sweep = PolicySweep(self.manager, self)
-        self.sweep.progress.connect(self.show_direction_rows)
+        self.sweep.progress.connect(self._sweep_progress)
         self.sweep.status.connect(lambda text: self.status.setText(text))
         self.training = None
+        self.active_command = None
+        self.active_source = ""
         self.training_buffer = b""
         self.training_completed = 0
         self.training_total = 0
@@ -448,6 +465,12 @@ class MuJoCoTab(QWidget):
         scores.addWidget(self.live_progress_score)
         evaluate_layout.addLayout(scores)
         evaluate_layout.addWidget(self.live_policy_status)
+        self.active_command_label = QLabel("")
+        self.active_command_label.setObjectName("activeCommand")
+        self.active_command_label.setAccessibleName("Command being shown")
+        self.active_command_label.setWordWrap(True)
+        self.active_command_label.hide()
+        evaluate_layout.addWidget(self.active_command_label)
         self.direction_table = QTableWidget(0, 11)
         self.direction_table.setHorizontalHeaderLabels([
             "Command (vx, vy, yaw)", "Track %", "Progress %", "Net / drift m",
@@ -531,6 +554,7 @@ class MuJoCoTab(QWidget):
         self.manager.lifecycle_changed.connect(self.state_changed)
         self.playback.status_changed.connect(self.playback_status)
         self.policy.status_changed.connect(self.status.setText)
+        self.policy.status_changed.connect(self._policy_status)
         QApplication.instance().aboutToQuit.connect(self.shutdown)
 
     def path_field(self, form, label, value, pattern, *, new_run=False):
@@ -652,6 +676,8 @@ class MuJoCoTab(QWidget):
 
     def stop_motion(self):
         self.release_on_end = False
+        if not self.active_source.startswith("Checkpoint"):
+            self.set_active_command(None)
         self.playback.stop("Motion stopped; existing servo targets remain active")
         self.policy.stop()
         self.sweep.stop()
@@ -733,6 +759,7 @@ class MuJoCoTab(QWidget):
         self.sweep.stop()
         self.policy.start("simulation", self.policy_path.text(),
                           command=[field.value() for field in self.command], torque=1023)
+        self.set_active_command(self.policy.command, "Running policy in simulation")
 
     def run_all_directions(self):
         self.stop_motion()
@@ -746,10 +773,80 @@ class MuJoCoTab(QWidget):
     def stop_policy(self):
         self.policy.stop()
         self.sweep.stop()
+        self.set_active_command(None)
+
+    def _policy_status(self, _message):
+        # The runner stops itself on stale feedback or errors; drop its highlight.
+        if self.active_source.startswith("Running") and self.policy.owner is None:
+            self.set_active_command(None)
+
+    def _sweep_progress(self, rows):
+        running = next((row["command"] for row in rows if row.get("state") == "running"), None)
+        if running is None:
+            if self.active_source.startswith("Testing"):
+                self.set_active_command(None)
+        else:
+            index = next(i for i, row in enumerate(rows) if row.get("state") == "running")
+            self.set_active_command(running, f"Testing all directions · {index+1}/{len(rows)}")
+        self.show_direction_rows(rows)
+
+    def set_active_command(self, command, source=""):
+        """Name the command currently shown in the preview and highlight its row."""
+        command = None if command is None else tuple(float(value) for value in command)
+        if command == self.active_command and source == self.active_source:
+            return
+        self.active_command, self.active_source = command, source if command is not None else ""
+        if command is None:
+            self.active_command_label.hide()
+        else:
+            in_table = self._active_row() is not None
+            self.active_command_label.setText(
+                f"▶ {source}: {describe_command(command)}"
+                f"  ({command[0]:+.3f}, {command[1]:+.3f}, {command[2]:+.3f})"
+                + ("" if in_table or not self.direction_table.rowCount()
+                   else " · not one of the table's probe commands"))
+            self.active_command_label.show()
+        self._highlight_active_row()
+
+    def _active_row(self):
+        if self.active_command is None:
+            return None
+        table = self.direction_table
+        for index in range(table.rowCount()):
+            item = table.item(index, 0)
+            command = None if item is None else item.data(Qt.ItemDataRole.UserRole)
+            if command is not None and np.allclose(command, self.active_command, atol=1e-6):
+                return index
+        return None
+
+    def _highlight_active_row(self):
+        table = self.direction_table
+        active = self._active_row()
+        for index in range(table.rowCount()):
+            highlighted = index == active
+            for column in range(table.columnCount()):
+                item = table.item(index, column)
+                if item is None:
+                    continue
+                font = QFont(item.font())
+                font.setBold(highlighted)
+                item.setFont(font)
+                item.setBackground(QColor(ACCENT) if highlighted else QColor(0, 0, 0, 0))
+                if highlighted:
+                    item.setForeground(QColor(WHITE))
+                else:
+                    item.setData(Qt.ItemDataRole.ForegroundRole, None)
+            first = table.item(index, 0)
+            if first is not None:
+                text = first.text().removeprefix("▶ ")
+                first.setText(f"▶ {text}" if highlighted else text)
+        if active is not None:
+            table.scrollToItem(table.item(active, 0))
 
     def update_direction_table_state(self):
         running = self.training is not None
-        self.direction_table.setEnabled(running)
+        # Readable (not greyed) whenever it has results to show.
+        self.direction_table.setEnabled(running or self.direction_table.rowCount() > 0)
         self.train_button.setEnabled(not running)
         self.stop_training_button.setEnabled(running)
 
@@ -778,7 +875,18 @@ class MuJoCoTab(QWidget):
                       "—" if oscillation is None else f"{oscillation:.2f}",
                       f"{row['fall_free_percent']}%")
             for column, text in enumerate(values):
-                table.setItem(index, column, QTableWidgetItem(text))
+                item = QTableWidgetItem(text)
+                if column == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, [float(value) for value in command])
+                    item.setToolTip(describe_command(command))
+                table.setItem(index, column, item)
+        self.update_direction_table_state()
+        self._highlight_active_row()
+        if self.active_command is not None:
+            # Rows may have arrived after the command; refresh the banner's note.
+            command, source = self.active_command, self.active_source
+            self.active_command = None
+            self.set_active_command(command, source)
 
     def state_changed(self):
         if self.renderer is not None:
@@ -863,6 +971,8 @@ class MuJoCoTab(QWidget):
         self.live_progress_score.setValue(0)
         self.live_progress_score.setFormat("Directional progress: --")
         self.live_policy_status.setText("Live policy preview is off.")
+        if self.active_source.startswith("Checkpoint"):
+            self.set_active_command(None)
         self.render_view()
 
     def poll_live_policy(self):
@@ -900,6 +1010,7 @@ class MuJoCoTab(QWidget):
             f"Checkpoint {self.live_policy_steps:,} steps · evaluating "
             f"0 / {evaluation.total_episodes} episodes")
         self.live_policy_step_timer.start()
+        self._show_preview_command()
         if self.renderer is not None:
             self.renderer.close()
             self.renderer = None
@@ -973,7 +1084,21 @@ class MuJoCoTab(QWidget):
                 f" · tracking {partial_tracking}% · {progress_text}"
                 f" · {evaluation.partial_speed:.2f} m/s{suffix}")
             self.show_direction_rows(evaluation.per_command_rows())
+        self._show_preview_command()
         self.render_view()
+
+    def _show_preview_command(self):
+        evaluation = self.live_policy_evaluation
+        if evaluation is None or not self.live_policy_preview.isChecked():
+            return
+        try:
+            command = evaluation.commands[evaluation.command_index]
+            source = (f"Checkpoint preview · command {evaluation.command_index+1}/"
+                      f"{len(evaluation.commands)}, episode {evaluation.episode_index+1}/"
+                      f"{evaluation.episodes}")
+        except (AttributeError, IndexError, TypeError):
+            return  # Labelling is cosmetic; never interrupt the evaluation timer.
+        self.set_active_command(command, source)
 
     def train(self):
         if self.training is not None:

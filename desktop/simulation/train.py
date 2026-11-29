@@ -15,13 +15,16 @@ from .training import (
     training_checkpoint_path,
     training_commands,
 )
+from .training_runtime import COLLAPSE_EVALUATIONS
 
 PROGRESS_PREFIX = "SAPROG_TRAINING_PROGRESS "
 HIDDEN_LAYERS = [128, 128]
-# Wide enough initial exploration to produce real steps through the servo slew
-# limit (std ~0.6 of the action range); the entropy bonus keeps it from
-# collapsing onto the stand-still optimum early in training.
-LOG_STD_INIT = -.5
+# Initial exploration std ~0.37 of the action range (~0.13 rad per joint). The
+# earlier ~0.6 (~0.21 rad) alone toppled most moving-command episodes, so early
+# rollouts were dominated by falls. The survival offset already makes standing
+# still a poor substitute for progress, and the entropy bonus keeps std from
+# collapsing, so the narrower start no longer risks a stand-still optimum.
+LOG_STD_INIT = -1.
 ENTROPY_COEFFICIENT = .005
 ROLLOUT_STEPS = 512  # per worker; 4 workers give 2048 transitions per update
 
@@ -68,6 +71,9 @@ def argument_parser():
     parser.add_argument("--eval-steps", type=int, default=25000)
     parser.add_argument("--eval-episodes", type=int, default=2, help="episodes per shared command")
     parser.add_argument("--eval-seed", type=int, default=10000)
+    parser.add_argument("--collapse-evaluations", type=int, default=COLLAPSE_EVALUATIONS,
+                        help="stop after this many consecutive evaluations where every episode "
+                             "falls almost immediately; 0 disables")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--output", type=Path, default=Path("policies/walk-v3.json"))
     parser.add_argument("--bounds", type=Path)
@@ -100,6 +106,8 @@ def main(argv=None):
         value = getattr(args, name)
         if value is not None and (not math.isfinite(value) or value <= 0):
             parser.error(f"--{name.replace('_', '-')} must be positive and finite")
+    if args.collapse_evaluations < 0:
+        parser.error("--collapse-evaluations must be zero (disabled) or positive")
     try:
         workers = worker_count(args.workers)
         training_commands(args.motions, args.speed_levels,
@@ -171,7 +179,8 @@ def main(argv=None):
                 agent, evaluation_env, args.output,
                 evaluation_contract(evaluation_env, args.eval_seed, args.eval_episodes),
                 resume=args.resume, checkpoint_steps=args.checkpoint_steps,
-                checkpoint_seconds=args.checkpoint_seconds, evaluation_steps=args.eval_steps)
+                checkpoint_seconds=args.checkpoint_seconds, evaluation_steps=args.eval_steps,
+                collapse_evaluations=args.collapse_evaluations)
             run_start, started_at, last_progress = agent.num_timesteps, time.monotonic(), 0.
             rollout_size = agent.n_steps * workers
             total = None if args.steps is None else math.ceil(args.steps/rollout_size)*rollout_size

@@ -118,6 +118,33 @@ class RewardRegressionTests(unittest.TestCase):
         self.assertLess(collapse, 0.)
         self.assertGreater(total, collapse)
 
+    def test_randomized_reset_starts_from_the_grounded_stand(self):
+        # randomize_dynamics calls mj_setConst, which used to overwrite the state
+        # with the airborne model default (~0.16 m) and a wrong reference height.
+        grounded = WalkingEnv(randomize=False)
+        self.addCleanup(grounded.close)
+        grounded.reset(options={"command": (0., 0., 0.)})
+        env = WalkingEnv(randomize=True)
+        self.addCleanup(env.close)
+        for seed in range(3):
+            env.reset(seed=seed, options={"command": (0., 0., 0.)})
+            self.assertAlmostEqual(env.nominal_height, grounded.nominal_height, delta=.003)
+            self.assertGreater(env.sim.data.ncon, 0)
+
+    def test_falling_never_beats_staying_up_under_exploration_noise(self):
+        env = WalkingEnv(randomize=True)
+        self.addCleanup(env.close)
+        rng = np.random.default_rng(0)
+        for command in ((0., 0., 0.), (.1, 0., 0.)):
+            env.reset(seed=0, options={"command": command})
+            for _ in range(40):
+                _, reward, fallen, _, _ = env.step(rng.normal(0., .6, 12))
+                if fallen:
+                    self.assertLess(reward, 0.)
+                    break
+                # A surviving step must never be worth less than ending the episode.
+                self.assertGreaterEqual(reward, 0., command)
+
     def test_motion_tracking_pays_more_than_remaining_stationary(self):
         env = WalkingEnv(randomize=False)
         self.addCleanup(env.close)
