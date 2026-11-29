@@ -31,10 +31,12 @@ def engine_fixture():
     data = SimpleNamespace(
         body=lambda name: body, qvel=np.zeros(6),
         geom_xpos=np.tile(np.array([0., 0., .1]), (len(names), 1)),
-        ncon=2, contact=[SimpleNamespace(geom1=0, geom2=len(names)-1)]*2)
+        ncon=2, contact=[SimpleNamespace(geom1=0, geom2=len(names)-1, pos=np.zeros(3))]*2)
     model = SimpleNamespace(ngeom=len(names),
                             geom=lambda index: SimpleNamespace(name=names[index]))
-    engine = SimpleNamespace(data=data, model=model, reset=Mock(),
+    engine = SimpleNamespace(data=data, model=model, reset=Mock(), floor_id=len(names)-1,
+                             mj=SimpleNamespace(mjtObj=SimpleNamespace(mjOBJ_GEOM=0),
+                                                mj_objectVelocity=Mock()),
                              metrics=Mock(return_value={"height": .16, "tilt": 0.}))
     return engine, body
 
@@ -113,9 +115,9 @@ class SweepTests(unittest.TestCase):
             body.xpos[:] += np.asarray((.1, 0., 0.)) * .05
             sweep._published("command-1", 0)
             row = sweep.rows[0]
-            self.assertEqual(row["gait_percent"], 100)
+            self.assertEqual(row["gait_percent"], 0)  # one static pair is not a trot
             self.assertAlmostEqual(row["foot_slip"], 0.)
-            self.assertAlmostEqual(row["cadence_hz"], 2.1)
+            self.assertAlmostEqual(row["cadence_hz"], 0.)
             self.assertAlmostEqual(row["body_oscillation"], 0.)
 
     def test_wrong_direction_movement_reports_negative_progress(self):

@@ -4,13 +4,11 @@ import math
 
 import numpy as np
 
-from .environment import (MOVEMENT_EPS, progress_from_step, standstill_drift,
-                          world_command)
+from .environment import MOVEMENT_EPS, progress_from_step, standstill_drift, world_command
 from .policy import PERIOD
 
 # Mirror the velocity-tracking reward terms for read-only visual scoring.
-TRACKING_POSITION_SCALE = .04
-TRACKING_YAW_SCALE = .25
+TRACKING_YAW_SCALE = .2**2
 
 
 def command_tracking(data, command, before, dt=PERIOD, command_world=None):
@@ -29,7 +27,8 @@ def command_tracking(data, command, before, dt=PERIOD, command_world=None):
     yaw_speed = data.qvel[5]
     command = np.asarray(command, dtype=float)
     tracking = math.exp(
-        -float(np.sum((velocity[:2] - command[:2])**2)) / TRACKING_POSITION_SCALE
+        -float(np.sum((velocity[:2] - command[:2])**2))
+        / max(.025, .5*np.linalg.norm(command[:2]))**2
         - float((yaw_speed - command[2])**2) / TRACKING_YAW_SCALE)
     progress, expected = progress_from_step(command, rotation, displacement,
                                             command_world, dt)
@@ -56,6 +55,8 @@ def summarize_command(command, stats):
         "target_speed": stats["target_sum"] / steps if steps else 0.,
         "speed_ratio_percent": ratio,
         "progress_percent": progress,
+        "yaw_progress_percent": (round(100*stats.get("yaw_sum", 0.)/stats["yaw_expected"])
+                                 if stats.get("yaw_expected", 0.) > 0 else None),
         "net_progress": stats["progress_sum"],
         "expected_progress": stats["expected_sum"],
         "standstill_drift": stats["drift_sum"],
@@ -103,6 +104,7 @@ class LivePolicyEvaluation:
                 "tracking_sum": 0., "speed_sum": 0., "target_sum": 0.,
                 "moving_speed_sum": 0., "moving_target_sum": 0.,
                 "progress_sum": 0., "expected_sum": 0., "drift_sum": 0.,
+                "yaw_sum": 0., "yaw_expected": 0.,
                 "gait_steps": 0, "gait_sum": 0., "slip_sum": 0., "cadence_sum": 0.,
                 "oscillation_sum": 0., "duty_sum": 0.}
 
@@ -115,7 +117,8 @@ class LivePolicyEvaluation:
         commands = policy.document.get("training_commands")
         if not isinstance(commands, list):
             raise ValueError("Policy has no saved evaluation commands")
-        env = WalkingEnv(profile=profile, randomize=True)
+        env = WalkingEnv(profile=profile, randomize=True,
+                         policy_version=policy.document["schema_version"])
         return cls(policy, env, commands)
 
     @property
@@ -153,6 +156,7 @@ class LivePolicyEvaluation:
         rotation = self.env.sim.data.body("base").xmat.reshape(3, 3)
         self.command_world = world_command(self.commands[self.command_index], rotation)
         self.current_return = 0.
+        self.episode_steps = 0
 
     def advance(self):
         action = self.policy.predict(self.observation)
@@ -162,6 +166,7 @@ class LivePolicyEvaluation:
          drift) = command_tracking(self.env.sim.data, self.env.command, before,
                                    command_world=self.command_world)
         self.current_return += float(reward)
+        self.episode_steps += 1
         self.tracking_sum += tracking
         self.speed_sum += speed
         self.target_speed_sum += target_speed
@@ -177,7 +182,9 @@ class LivePolicyEvaluation:
         stats["expected_sum"] += expected
         stats["drift_sum"] += drift
         stats["steps"] += 1
-        if target_speed > MOVEMENT_EPS:
+        stats["yaw_sum"] += float(np.sign(self.env.command[2])*self.env.sim.data.qvel[5]*PERIOD)
+        stats["yaw_expected"] += abs(self.env.command[2])*PERIOD
+        if target_speed > MOVEMENT_EPS or abs(self.env.command[2]) > MOVEMENT_EPS:
             self.moving_speed_sum += speed
             self.moving_target_sum += target_speed
             stats["moving_speed_sum"] += speed
@@ -203,6 +210,13 @@ class LivePolicyEvaluation:
             raise ValueError("Live evaluation returned a non-finite reward")
         if not (terminated or truncated):
             return None
+
+        # Match offline evaluation: a fall still owes the rest of the command.
+        remaining = max(0, self.env.max_steps-self.episode_steps)
+        missed = remaining*PERIOD*float(np.linalg.norm(self.env.command[:2]))
+        self.expected_sum += missed
+        stats["expected_sum"] += missed
+        stats["yaw_expected"] += remaining*PERIOD*abs(self.env.command[2])
 
         self.episode_returns.append(self.current_return)
         self.fall_free += not terminated

@@ -97,6 +97,27 @@ class Simulation:
         self.mj.mj_setConst(self.model, self.data)
         self.mj.mj_forward(self.model, self.data)
 
+    def reset_grounded(self):
+        """Reset a policy episode to a repeatable, torque-supported stand.
+
+        Cache the settled pose, not an airborne spawn. Interactive reset/drop
+        keeps using reset() and its existing torque-free behavior.
+        """
+        self.reset()
+        if not hasattr(self, "_standing_qpos"):
+            self.step(round(1. / self.model.opt.timestep))
+            metrics = self.metrics()
+            if metrics["height"] < .065 or metrics["tilt"] > .35:
+                raise ValueError("Nominal pose cannot settle into a stable stand")
+            self._standing_qpos = self.data.qpos.copy()
+        self.data.qpos[:] = self._standing_qpos
+        self.data.qvel[:] = 0.
+        self.data.qacc_warmstart[:] = 0.
+        self.data.time = 0.
+        self.targets = self.initial.copy()
+        self.reference = self.initial.copy()
+        self.mj.mj_forward(self.model, self.data)
+
     def apply_pose_offset(self, offset):
         """Offset the reset pose slightly without moving the servo targets."""
         pose = np.clip(self.initial + np.asarray(offset, dtype=float),
@@ -149,6 +170,10 @@ class Simulation:
             self.mj.mj_step(self.model, self.data)
             if not np.isfinite(self.data.qpos).all() or not np.isfinite(self.data.qvel).all():
                 raise RuntimeError("Physics became non-finite; reduce timestep or servo gains")
+        if count:
+            # mj_step integrates qpos after calculating transforms. Refresh once
+            # at the control boundary so rewards, contacts and IMU share a pose.
+            self.mj.mj_forward(self.model, self.data)
 
     def metrics(self):
         body = self.data.body("base")

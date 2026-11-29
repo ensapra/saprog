@@ -8,6 +8,7 @@ from functools import partial
 from pathlib import Path
 
 from .training import (
+    CURRICULUM_STAGES,
     DEFAULT_TRAINING_SPEEDS,
     MOTION_GROUPS,
     SPEED_LEVELS,
@@ -19,6 +20,8 @@ PROGRESS_PREFIX = "SAPROG_TRAINING_PROGRESS "
 
 
 def initialize_actor_from_policy(agent, policy, torch):
+    if policy.document.get("schema_version") != 3:
+        raise ValueError("Legacy policies lack balance/history inputs; start a new output run")
     actor_layers = [
         module for module in agent.policy.mlp_extractor.policy_net
         if isinstance(module, torch.nn.Linear)
@@ -59,7 +62,7 @@ def argument_parser():
     parser.add_argument("--eval-episodes", type=int, default=2, help="episodes per shared command")
     parser.add_argument("--eval-seed", type=int, default=10000)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--output", type=Path, default=Path("policies/walk.json"))
+    parser.add_argument("--output", type=Path, default=Path("policies/walk-v3.json"))
     parser.add_argument("--bounds", type=Path)
     parser.add_argument("--stop-file", type=Path)
     parser.add_argument("--motions", nargs="+", choices=MOTION_GROUPS, default=MOTION_GROUPS)
@@ -96,6 +99,8 @@ def main(argv=None):
     except ValueError as error:
         parser.error(str(error))
     checkpoint = training_checkpoint_path(args.output)
+    if not args.resume and (checkpoint.exists() or args.output.exists()):
+        parser.error("output already exists; choose a new output path or resume a compatible run")
     if args.resume and not checkpoint.is_file() and not args.output.is_file():
         parser.error(f"no PPO checkpoint or policy JSON found for {args.output}")
     limit_cpu_threads()
@@ -112,6 +117,9 @@ def main(argv=None):
         from .rollouts import RolloutEnvs
 
         torch.set_num_threads(1)
+        if args.resume and args.output.is_file() and Policy(args.output).document["schema_version"] < 3:
+            parser.error("legacy policy lacks balance/history inputs; choose a new output path "
+                         "and start without --resume")
         device, reason = select_device(torch, args.device)
         print(f"Device={device}; workers={workers}; CPU simulation; {reason}. "
               "Small PPO networks may be faster with --device cpu; compare steps/s.", flush=True)
@@ -130,12 +138,18 @@ def main(argv=None):
             env.seed(args.seed)
             if args.resume and checkpoint.is_file():
                 agent = PPO.load(checkpoint, env=env, device=device)
+                states = getattr(agent, "saprog_curriculum", None)
+                if states:
+                    for index in range(workers):
+                        env.env_method("restore_curriculum_state", states[index % len(states)],
+                                       indices=index)
                 print(f"Resuming latest PPO checkpoint {checkpoint}; actor/critic and optimizer "
                       "restored; simulation episodes restart.", flush=True)
             else:
                 agent = PPO("MlpPolicy", env, seed=args.seed, device=device, n_steps=512,
                             batch_size=64, verbose=0,
-                            policy_kwargs={"net_arch": {"pi": [64, 64], "vf": [64, 64]}})
+                            policy_kwargs={"net_arch": {"pi": [64, 64], "vf": [64, 64]},
+                                           "log_std_init": -1.5})
                 if args.resume:
                     agent.num_timesteps = initialize_actor_from_policy(agent, Policy(args.output), torch)
                     print(f"Warm-starting actor from {args.output}; critic and optimizer are new",
@@ -163,9 +177,14 @@ def main(argv=None):
                     "steps_per_second": round(completed/max(elapsed, .001), 1),
                     "device": device, "workers": workers, "best_return": session.state["best_score"],
                     "best_selection": session.state.get("best_selection_score"),
+                    "curriculum": [CURRICULUM_STAGES[state["stage"]]
+                                   for state in getattr(agent, "saprog_curriculum", [])],
                 }), flush=True)
 
             class TrainingCallback(BaseCallback):
+                def _on_rollout_end(self):
+                    self.model.saprog_curriculum = env.env_method("get_curriculum_state")
+
                 def _on_step(self):
                     progress()
                     return not stop.requested()

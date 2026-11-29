@@ -34,6 +34,7 @@ class FakeEnv:
         self.velocity = np.asarray(velocity, dtype=float)
         self.yaw = yaw
         self.steps_per_episode = steps_per_episode
+        self.max_steps = steps_per_episode
         self.fall_at_step = fall_at_step
         self.gait_info = dict(gait_info or {})
         self.steps = 0
@@ -144,7 +145,7 @@ class LivePolicyTests(unittest.TestCase):
         env = FakeEnv((.02, 0., 0.))
         result = self.evaluation(env).advance()
         self.assertAlmostEqual(result["tracking_percent"],
-                               round(100 * math.exp(-.08**2 / .04)))
+                           round(100 * math.exp(-.08**2 / .05**2)))
         self.assertEqual(result["speed_ratio_percent"], 20)
         self.assertEqual(result["progress_percent"], 20)
         self.assertAlmostEqual(result["net_progress"], .02 * PERIOD)
@@ -175,7 +176,7 @@ class LivePolicyTests(unittest.TestCase):
         env = FakeEnv((0., 0., 0.), yaw=0.)
         wrong_direction = self.evaluation(env, ((0., 0., .4),)).advance()
         self.assertAlmostEqual(wrong_direction["tracking_percent"],
-                               round(100 * math.exp(-.4**2 / .25)))
+                           round(100 * math.exp(-.4**2 / .2**2)))
 
     def test_falls_reduce_fall_free_percentage(self):
         env = FakeEnv((.1, 0., 0.), steps_per_episode=2, fall_at_step=1)

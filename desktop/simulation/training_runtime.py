@@ -50,16 +50,16 @@ class StopRequest:
 
 def evaluation_contract(env, seed, episodes):
     """Invalidate score comparisons/resume when the shared task or protocol changes."""
-    from . import actuator, engine, environment, model, policy, training
+    from . import actuator, engine, environment, model, policy, train, training
     from .model import configuration_signature
 
     return {
         "signature": configuration_signature(),
         "task_sha256": hashlib.sha256("\n".join(
             Path(module.__file__).read_text(encoding="utf-8")
-            for module in (actuator, engine, environment, model, policy, training)
-        ).encode()).hexdigest(),
-        "evaluation_version": 3,
+            for module in (actuator, engine, environment, model, policy, training, train)
+        ).encode() + Path(__file__).read_bytes()).hexdigest(),
+        "evaluation_version": 4,
         "commands": [list(command) for command in env.commands],
         "bounds": env.sim.bounds.tolist(), "nominal": env.sim.initial.tolist(),
         "episode_steps": env.max_steps, "seed": seed, "episodes_per_command": episodes,
@@ -71,15 +71,22 @@ def deployment_gates(result):
     """Return explicit, independently checkable simulation acceptance gates."""
     per_command = result.get("per_command", [])
     moving = [row for row in per_command if row.get("progress_percent") is not None]
+    turning = [row for row in per_command if abs(row.get("command", [0, 0, 0])[2]) > 1e-3]
     gait = result.get("gait_percent")
     slip = result.get("foot_slip")
     oscillation = result.get("body_oscillation")
     gates = {
         "complete_sweep": bool(per_command)
                           and len(per_command) == result.get("commands_evaluated", 0),
-        "directional_progress": (result.get("progress_percent") or 0) >= PROGRESS_GATE_PERCENT,
-        "every_direction": bool(moving) and all(
-            row["progress_percent"] >= DIRECTION_GATE_PERCENT for row in moving),
+        "directional_progress": ((result.get("progress_percent") or 0) >= PROGRESS_GATE_PERCENT
+                                 if moving else bool(turning) and all(
+                                     (row.get("yaw_progress_percent") or 0) >= PROGRESS_GATE_PERCENT
+                                     for row in turning)),
+        "every_direction": bool(moving or turning) and all(
+            row["progress_percent"] >= DIRECTION_GATE_PERCENT for row in moving) and all(
+                (row.get("yaw_progress_percent") or 0) >= DIRECTION_GATE_PERCENT for row in turning),
+        "turning": all((row.get("yaw_progress_percent") or 0) >= DIRECTION_GATE_PERCENT
+                       for row in per_command if abs(row.get("command", [0, 0, 0])[2]) > 1e-3),
         "fall_free": result.get("fall_free_percent", 0) >= FALL_FREE_GATE_PERCENT,
         "standstill": result.get("standstill_drift", 0.) <= STAND_DRIFT_GATE_METRES,
         "diagonal_gait": gait is not None and gait >= GAIT_GATE_PERCENT,
@@ -93,10 +100,12 @@ def deployment_gates(result):
 
 def evaluate(agent, env, stop, *, seed=10000, episodes=2, heartbeat=lambda: None):
     """Equal coverage of the command set, logging explicit directional results."""
+    from .policy import PERIOD
+
     rows = []
     for command in env.commands:
         returns, lengths, failures = [], [], []
-        progress_total = expected_total = drift_total = 0.
+        progress_total = expected_total = drift_total = yaw_total = 0.
         speed_total = target_total = 0.
         gait_total = slip_total = oscillation_total = cadence_total = duty_total = 0.
         observed_steps = gait_steps = 0
@@ -113,11 +122,11 @@ def evaluate(agent, env, stop, *, seed=10000, episodes=2, heartbeat=lambda: None
                 total += float(reward)
                 observed_steps += 1
                 progress_total += float(info.get("progress", 0.))
-                expected_total += float(info.get("expected_progress", 0.))
                 drift_total += float(info.get("standstill_drift", 0.))
                 speed_total += float(info.get("body_speed", 0.))
                 target_total += float(info.get("target_speed", 0.))
-                if float(info.get("target_speed", 0.)) > 1e-3:
+                yaw_total += float(info.get("yaw_progress", 0.))
+                if any(abs(value) > 1e-3 for value in command):
                     gait_total += float(info.get("diagonal_coherence", 0.))
                     slip_total += float(info.get("foot_slip", 0.))
                     oscillation_total += float(info.get("body_oscillation", 0.))
@@ -132,6 +141,8 @@ def evaluate(agent, env, stop, *, seed=10000, episodes=2, heartbeat=lambda: None
             returns.append(total)
             lengths.append(length)
             failures.append(bool(terminated))
+        expected_total = math.hypot(*command[:2])*env.max_steps*PERIOD*episodes
+        expected_yaw = abs(command[2])*env.max_steps*PERIOD*episodes
         rows.append({
             "command": list(command), "mean_return": sum(returns)/episodes,
             "mean_length": sum(lengths)/episodes,
@@ -140,6 +151,8 @@ def evaluate(agent, env, stop, *, seed=10000, episodes=2, heartbeat=lambda: None
             "progress_percent": (round(100*progress_total/expected_total)
                                  if expected_total > 0 else None),
             "net_progress": progress_total, "expected_progress": expected_total,
+            "yaw_progress_percent": (round(100*yaw_total/expected_yaw)
+                                     if expected_yaw > 0 else None),
             "mean_speed": speed_total/max(1, observed_steps),
             "target_speed": target_total/max(1, observed_steps),
             "standstill_drift": drift_total/episodes,
@@ -154,7 +167,7 @@ def evaluate(agent, env, stop, *, seed=10000, episodes=2, heartbeat=lambda: None
     if not rows:
         raise ValueError("Shared environment provides no evaluation commands")
     moving = [row for row in rows if row["progress_percent"] is not None]
-    stand = [row for row in rows if row["progress_percent"] is None]
+    stand = [row for row in rows if not any(abs(value) > 1e-3 for value in row["command"])]
     expected_total = sum(row["expected_progress"] for row in moving)
     gait_steps = sum(row["gait_steps"] for row in rows)
 
@@ -189,12 +202,23 @@ def evaluate(agent, env, stop, *, seed=10000, episodes=2, heartbeat=lambda: None
 
 
 def selection_score(result):
-    """Rank policies by commanded success, survival and stand stability."""
-    progress = result.get("progress_percent") or 0.
-    fall_free = result.get("fall_free_percent", 0.)
+    """Rank passing gates first, survival second, then bounded task quality.
+
+    One percentage point of survival beats every possible quality improvement.
+    Overspeed cannot buy priority over survival.
+    """
+    progress = result.get("progress_percent")
+    if progress is None:
+        yaw = [row["yaw_progress_percent"] for row in result.get("per_command", [])
+               if row.get("yaw_progress_percent") is not None]
+        progress = sum(yaw)/len(yaw) if yaw else 0.
+    progress = min(100., max(0., progress))
+    fall_free = min(100., max(0., result.get("fall_free_percent", 0.)))
     stand_drift = max(0., float(result.get("standstill_drift", 0.)))
     stand_score = 1. / (1. + stand_drift/.02)
-    return (.6*progress/100. + .3*fall_free/100. + .1*stand_score)
+    gait = min(100., max(0., result.get("gait_percent") or 0.))/100.
+    quality = .6*progress/100. + .3*gait + .1*stand_score
+    return 2.*deployment_gates(result)["pass"] + fall_free/100. + .001*quality
 
 
 def atomic_json(path, value):

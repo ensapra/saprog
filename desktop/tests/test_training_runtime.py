@@ -31,8 +31,8 @@ from simulation.training_runtime import (
     TrainingSession,
     atomic_checkpoint,
     deployment_gates,
-    evaluation_contract,
     evaluate,
+    evaluation_contract,
     selection_score,
     train_continuously,
 )
@@ -236,12 +236,12 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(result["per_command"][1]["gait_percent"], None)
         self.assertTrue(result["gates"]["diagonal_gait"])
 
-    def test_evaluation_contract_uses_version_three(self):
+    def test_evaluation_contract_uses_version_four(self):
         env = SimpleNamespace(commands=((0., 0., 0.),), max_steps=200, randomize=True,
                               sim=SimpleNamespace(bounds=np.zeros((12, 2)),
                                                   initial=np.zeros(12)))
         contract = evaluation_contract(env, 10000, 2)
-        self.assertEqual(contract["evaluation_version"], 3)
+        self.assertEqual(contract["evaluation_version"], 4)
         self.assertEqual(len(contract["task_sha256"]), 64)
         self.assertEqual(contract["episodes_per_command"], 2)
 
@@ -276,7 +276,7 @@ class EvaluationTests(unittest.TestCase):
         good = {"progress_percent": 90, "fall_free_percent": 100, "standstill_drift": 0.}
         poor = {"progress_percent": 10, "fall_free_percent": 40, "standstill_drift": .05}
         self.assertGreater(selection_score(good), selection_score(poor))
-        self.assertAlmostEqual(selection_score(good), .6*.9 + .3 + .1)
+        self.assertAlmostEqual(selection_score(good), 1. + .001*(.6*.9 + .1))
 
     def test_partial_evaluation_is_not_eligible(self):
         stop = StopRequest()

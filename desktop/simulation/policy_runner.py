@@ -4,11 +4,20 @@ import time
 
 import numpy as np
 from PySide6.QtCore import QObject, QTimer, Signal
+from ros_manager.config import IMU_ORIENTATION, IMU_RAW
 from servo_limits import get_servo_limits
 
 from .model import SERVOS
-from .policy import (PERIOD, POLICY_SPEED, Policy, action_targets, advance_gait_phase,
-                     observation)
+from .policy import (
+    PERIOD,
+    POLICY_SPEED,
+    ObservationHistory,
+    Policy,
+    action_targets,
+    advance_gait_phase,
+    observation,
+    projected_gravity,
+)
 
 
 class PolicyRunner(QObject):
@@ -20,6 +29,7 @@ class PolicyRunner(QObject):
         self.limits = get_servo_limits(manager)
         self.owner = None
         self.token = None
+        self.imu_tokens = []
         self.pending = None
         self.feedback = None
         self.stamp = None
@@ -62,6 +72,17 @@ class PolicyRunner(QObject):
         self.previous_q = self.previous_target = None
         self.previous_action = np.zeros(12)
         self.gait_phase = 0.
+        self.history = ObservationHistory()
+        self.imu = {}
+        if self.policy.document["schema_version"] >= 3:
+            try:
+                for topic in (IMU_RAW, IMU_ORIENTATION):
+                    self.imu_tokens.append(self.manager.request_topic(
+                        topic.topic, topic.message_type, package=topic.package,
+                        executable=topic.executable))
+            except Exception:
+                self.stop()
+                raise
         self.timer.start()
         self.status_changed.emit("Policy waiting for fresh feedback")
 
@@ -85,6 +106,9 @@ class PolicyRunner(QObject):
         if self.token is not None:
             self.manager.release(self.token)
             self.token = None
+        for token in self.imu_tokens:
+            self.manager.release(token)
+        self.imu_tokens.clear()
         if active:
             self.status_changed.emit(message)
 
@@ -93,7 +117,30 @@ class PolicyRunner(QObject):
             self.stop()
 
     def observe(self, topic, message):
-        if self.owner is None or topic != "/saprog/joint_states":
+        if self.owner is None:
+            return
+        if topic in (IMU_RAW.topic, IMU_ORIENTATION.topic) and self.imu_tokens:
+            try:
+                stamp = message["header"]["stamp"]
+                stamp = int(stamp["sec"])*10**9+int(stamp["nanosec"])
+                if not 0 <= message["_ros_received_at_ns"]-stamp <= 250_000_000:
+                    return
+                previous = self.imu.get(topic)
+                if previous is not None and stamp <= previous[2]:
+                    return
+                if topic == IMU_RAW.topic:
+                    vector = message["angular_velocity"]
+                    value = np.array([vector[key] for key in ("x", "y", "z")], dtype=float)
+                else:
+                    quaternion = message["quaternion"]
+                    value = projected_gravity([quaternion[key] for key in ("x", "y", "z", "w")])
+                if not np.isfinite(value).all():
+                    raise ValueError("Invalid IMU sample")
+                self.imu[topic] = (value, time.monotonic(), stamp)
+            except (ValueError, KeyError, TypeError):
+                self.stop("Policy stopped: invalid IMU feedback")
+            return
+        if topic != "/saprog/joint_states":
             return
         try:
             stamp = message["header"]["stamp"]
@@ -127,6 +174,8 @@ class PolicyRunner(QObject):
         if getattr(backend, "paused", False):
             # Suspension must not consume wall-clock startup/transport deadlines.
             self.received = self.started = self.sent = time.monotonic()
+            for topic, (value, _received, stamp) in self.imu.items():
+                self.imu[topic] = (value, self.received, stamp)
             return
         now = time.monotonic()
         if self.feedback is None:
@@ -137,6 +186,15 @@ class PolicyRunner(QObject):
             self.stop("Policy stopped: stale feedback or command timeout")
             return
         if self.pending is not None or self.used_stamp == self.stamp:
+            return
+        balance = self.policy.document["schema_version"] >= 3
+        if balance and any(topic not in self.imu for topic in (IMU_RAW.topic, IMU_ORIENTATION.topic)):
+            if now-self.started > 3:
+                self.stop("Policy stopped: no fresh IMU orientation and angular velocity")
+            return
+        if balance and any(now-sample[1] > .25 or abs(self.stamp-sample[2]) > 250_000_000
+                           for sample in self.imu.values()):
+            self.stop("Policy stopped: stale or unsynchronized IMU feedback")
             return
         control_time = self.manager.clock() if hasattr(self.manager, "clock") else now
         if control_time - self.last_control < PERIOD-1e-8:
@@ -151,10 +209,14 @@ class PolicyRunner(QObject):
             if np.any(q < self.bounds[:, 0]-.05) or np.any(q > self.bounds[:, 1]+.05):
                 raise ValueError("Measured joint outside policy/hardware bounds")
             dt = (self.stamp-self.used_stamp)/1e9 if self.used_stamp is not None else PERIOD
-            phased = getattr(self.policy, "observation_size", 39) == 41
+            phased = getattr(self.policy, "observation_size", 39) >= 41
             if phased:
+                kwargs = ({"gravity": self.imu[IMU_ORIENTATION.topic][0],
+                           "angular_velocity": self.imu[IMU_RAW.topic][0]} if balance else {})
                 obs = observation(q, self.previous_q, self.previous_action, self.command,
-                                  dt, phase=self.gait_phase)
+                                  dt, phase=self.gait_phase, **kwargs)
+                if balance:
+                    obs = self.history.append(obs)
             else:
                 obs = observation(q, self.previous_q, self.previous_action, self.command, dt)
             action = self.policy.predict(obs)
@@ -163,7 +225,8 @@ class PolicyRunner(QObject):
             self.sent = now
             self.previous_q, self.previous_action, self.previous_target = q.copy(), action, targets
             if phased:
-                self.gait_phase = advance_gait_phase(self.gait_phase, self.command)
+                self.gait_phase = advance_gait_phase(self.gait_phase, self.command, dt,
+                                                     legacy=not balance)
             self.used_stamp = self.stamp
             self.last_control = control_time
         except (ValueError, RuntimeError) as error:

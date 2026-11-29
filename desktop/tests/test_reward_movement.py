@@ -12,6 +12,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from simulation.environment import (  # noqa: E402
+    SEGMENT_PROGRESS_WEIGHT,
     WalkingEnv,
     command_success_gate,
     directional_progress,
@@ -19,7 +20,6 @@ from simulation.environment import (  # noqa: E402
     posture_terms,
     progress_from_step,
     ramp,
-    SEGMENT_PROGRESS_WEIGHT,
     speed_error_ratio,
     stability_terms,
     standstill_drift,
@@ -160,7 +160,7 @@ class PostureTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("mujoco"), "MuJoCo required")
 class RewardSignTests(unittest.TestCase):
-    def test_standing_still_under_motion_request_is_negative(self):
+    def test_alive_stand_is_positive_but_pays_less_than_requested_stand(self):
         env = WalkingEnv(motions=("forward_backward",), speed_levels=("fast",))
         with patch.object(env.sim, "step", lambda count: None), \
                 patch.object(env.sim, "metrics", return_value={"height": .16, "tilt": 0.}):
@@ -168,8 +168,8 @@ class RewardSignTests(unittest.TestCase):
             _, moving, _, _, _ = env.step(np.zeros(12))
             env.reset(options={"command": (0., 0., 0.)})
             _, idle, _, _, _ = env.step(np.zeros(12))
-        self.assertLess(moving, 0., moving)
-        self.assertGreater(idle, 0., idle)
+        self.assertGreater(moving, 0., moving)
+        self.assertGreater(idle, moving)
 
     def test_level_stand_is_rewarded_above_tilted_pose(self):
         env = WalkingEnv(motions=("forward_backward",), speed_levels=("fast",))
@@ -273,6 +273,7 @@ class RewardSignTests(unittest.TestCase):
 
     def test_diagonal_support_and_clearance_score_above_same_side_support(self):
         env = WalkingEnv(randomize=False)
+        env.reset()
         legs = tuple(env.foot_geoms)
 
         def score(contacts, lifted):
@@ -296,6 +297,7 @@ class RewardSignTests(unittest.TestCase):
 
     def test_contacting_foot_slip_is_penalized(self):
         env = WalkingEnv(randomize=False)
+        env.reset()
         legs = tuple(env.foot_geoms)
         stationary = {leg: np.array([0., 0., .1]) for leg in legs}
         moved = {leg: value.copy() for leg, value in stationary.items()}
@@ -307,7 +309,10 @@ class RewardSignTests(unittest.TestCase):
             env.steps = 0
             env.previous_foot_positions = stationary
             with patch.object(env, "_foot_positions", return_value=positions), \
-                    patch.object(env, "_contacts", return_value=contacts):
+                    patch.object(env, "_contacts", return_value=contacts), \
+                    patch("simulation.environment.foot_contact_speeds", return_value={
+                        "front_right": np.linalg.norm(positions["front_right"]
+                                                      - stationary["front_right"])/PERIOD}):
                 return env._gait_terms(.1)[1]
 
         self.assertEqual(slip_penalty(stationary), 0.)
@@ -329,7 +334,8 @@ class RewardSignTests(unittest.TestCase):
             phase = info["gait_phase"]
             np.testing.assert_allclose(
                 obs[-2:], [np.sin(phase), np.cos(phase)], atol=1e-6)
-            self.assertGreater(info["cadence_hz"], gait_frequency((0., 0., 0.)))
+            self.assertEqual(info["cadence_hz"], 0.)
+            self.assertGreater(info["target_cadence_hz"], gait_frequency((0., 0., 0.)))
         finally:
             env.close()
 

@@ -7,6 +7,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from servo_limits.service import ServoLimits
 
 from .model import SERVOS
+from .policy import PERIOD
 
 
 class SimulationLimits(ServoLimits):
@@ -75,13 +76,16 @@ class SimulationManager(QObject):
         self.servo_limits.invalidate("Simulation stopped")
         self.lifecycle_changed.emit()
 
-    def reset(self, *, drop_height=None):
+    def reset(self, *, drop_height=None, grounded=False):
         self.require_engine()
         if drop_height is not None and not .2 <= drop_height <= 2:
             raise ValueError("Drop height must be between 0.2 and 2 metres")
         self.torque_release_requested.emit()
         self.cancel_commands(list(self._commands))
-        self.engine.reset()
+        if grounded:
+            self.engine.reset_grounded()
+        else:
+            self.engine.reset()
         if drop_height is not None:
             joint_id = self.engine.mj.mj_name2id(
                 self.engine.model, self.engine.mj.mjtObj.mjOBJ_JOINT, "floating_base")
@@ -103,8 +107,8 @@ class SimulationManager(QObject):
         return self.engine
 
     def request_topic(self, topic, message_type, **_provider):
-        if topic != "/saprog/joint_states":
-            raise ValueError("Simulation only supplies logical joint feedback")
+        if topic not in ("/saprog/joint_states", "/saprog/imu/data_raw", "/saprog/imu/orientation"):
+            raise ValueError("Simulation supplies joint and IMU feedback")
         self.require_engine()
         return uuid.uuid4().hex
 
@@ -149,11 +153,21 @@ class SimulationManager(QObject):
         if not self.engine:
             return
         stamp = round(self.clock() * 1e9)
+        self._feedback_time = self.clock()
         self.message_received.emit("/saprog/joint_states", {
             "name": list(SERVOS), "position": self.engine.positions.tolist(),
             "velocity": self.engine.velocities.tolist(),
             "header": {"stamp": {"sec": stamp//10**9, "nanosec": stamp % 10**9}},
             "_ros_received_at_ns": stamp})
+        header = {"stamp": {"sec": stamp//10**9, "nanosec": stamp % 10**9}}
+        quaternion = self.engine.data.qpos[3:7]  # MuJoCo w/x/y/z
+        angular = self.engine.data.qvel[3:6]  # free-joint angular velocity is body-frame
+        self.message_received.emit("/saprog/imu/data_raw", {
+            "header": header, "_ros_received_at_ns": stamp,
+            "angular_velocity": dict(zip(("x", "y", "z"), angular.tolist()))})
+        self.message_received.emit("/saprog/imu/orientation", {
+            "header": header, "_ros_received_at_ns": stamp,
+            "quaternion": dict(zip(("w", "x", "y", "z"), quaternion.tolist()))})
         self.updated.emit(self.engine.metrics())
 
     def tick(self):
@@ -179,10 +193,11 @@ class SimulationManager(QObject):
             count = min(100, int(self._remaining/dt))
             self.engine.step(count)
             self._remaining -= count*dt
+            if self.clock()-self._feedback_time >= PERIOD-1e-8:
+                self.feedback()
             self._display += elapsed
             if self._display >= 1/30:
                 self._display = 0.
-                self.feedback()
                 if self.viewer is not None:
                     if self.viewer.is_running():
                         self.viewer.sync()

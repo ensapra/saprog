@@ -103,50 +103,50 @@ class TrainingCoverageTests(unittest.TestCase):
         self.assertEqual(default.sample_count, 0)
         self.assertEqual(default.evaluation_commands(), curriculum.evaluation_commands())
 
-    def test_optional_curriculum_warms_up_with_stand_and_cardinal_motion(self):
+    def test_curriculum_requires_competence_and_preserves_evaluation_probes(self):
+        from simulation.training import CURRICULUM_WINDOW
+
         sampler = CommandSampler(curriculum=True)
         rng = np.random.default_rng(7)
-        early = np.array([sampler.sample(rng) for _ in range(450)])
-        self.assertTrue(np.all(early[:, 1:] == 0.))
-        self.assertTrue(np.any(np.all(early == 0, axis=1)))
-        cardinal = np.array([sampler.sample(rng) for _ in range(1000)])
-        self.assertTrue(np.all(cardinal[:, 2] == 0.))
-        later = np.array([sampler.sample(rng) for _ in range(3000)])
-        self.assertTrue(np.any(later[:, 2] != 0.))
-        self.assertTrue(np.any(np.all(later[:, :2] != 0, axis=1)))
-
-    def test_curriculum_stages_progress_to_full_coverage(self):
-        self.assertEqual(CURRICULUM_STAGES, (400, 1200, 2500, 5000))
-        sampler = CommandSampler(curriculum=True)
-        rng = np.random.default_rng(11)
-        limits = np.asarray(sampler.limits, dtype=float)
-
-        for _ in range(CURRICULUM_STAGES[0]):
-            sampler.sample(rng)
-        gait_warmup = np.array([sampler.sample(rng) for _ in range(500)])
-        self.assertTrue(np.all(gait_warmup[:, 2] == 0.))
-        nonzero = gait_warmup[np.any(gait_warmup[:, :2] != 0, axis=1)]
-        self.assertGreater(len(nonzero), 0)
-        ratios = np.abs(nonzero[:, :2]) / limits[:2]
-        self.assertTrue(np.all(ratios <= .2 + 1e-12))
-        self.assertTrue(np.any(ratios >= .05 - 1e-12))
-
-        for _ in range(CURRICULUM_STAGES[1]-CURRICULUM_STAGES[0]):
-            sampler.sample(rng)
-        translation = np.array([sampler.sample(rng) for _ in range(500)])
-        self.assertTrue(np.all(translation[:, 2] == 0.))
+        probes = sampler.evaluation_commands()
+        # Time and repeated failures cannot unlock harder commands.
+        for _ in range(6000):
+            self.assertEqual(sampler.sample(rng), (0., 0., 0.))
+            sampler.record_outcome(False, 0., 0.)
+        self.assertEqual(sampler.stage, 0)
+        for _ in range(CURRICULUM_WINDOW):
+            sampler.record_outcome(True, 0., 0.)
+        self.assertEqual(sampler.stage, 0)  # surviving while drifting is not standing
+        for _ in range(CURRICULUM_WINDOW):
+            sampler.record_outcome(True, 1., 0.)
+        self.assertEqual(sampler.stage, 1)
+        forward = np.array([sampler.sample(rng) for _ in range(100)])
+        self.assertTrue(np.all(forward[:, 0] > 0))
+        self.assertTrue(np.all(forward[:, 1:] == 0))
+        for _ in range(CURRICULUM_WINDOW):
+            sampler.record_outcome(True, 0., 0.)
+        self.assertEqual(sampler.stage, 1)
+        for _ in range(CURRICULUM_WINDOW):
+            sampler.record_outcome(True, .9, .8)
+        self.assertEqual(sampler.stage, 2)
+        translation = np.array([sampler.sample(rng) for _ in range(200)])
+        self.assertTrue(np.all(translation[:, 2] == 0))
         self.assertTrue(np.any(np.all(translation[:, :2] != 0, axis=1)))
-
-        for _ in range(CURRICULUM_STAGES[2]-CURRICULUM_STAGES[1]):
-            sampler.sample(rng)
-        turns = np.array([sampler.sample(rng) for _ in range(1000)])
-        self.assertTrue(np.any(turns[:, 2] != 0.))
-        self.assertTrue(np.all(np.abs(turns[:, 2]) <= limits[2]*(2/3) + 1e-12))
-
-        for _ in range(CURRICULUM_STAGES[3]-CURRICULUM_STAGES[2]):
-            sampler.sample(rng)
-        full = np.array([sampler.sample(rng) for _ in range(2000)])
-        self.assertTrue(np.any(np.abs(full[:, 2]) > limits[2]*(2/3)))
+        restored = CommandSampler(curriculum=True)
+        restored.restore(sampler.state())
+        self.assertEqual(restored.state(), sampler.state())
+        for _ in range(CURRICULUM_WINDOW):
+            sampler.record_outcome(True, .9, .8)
+        self.assertEqual(sampler.stage, 3)
+        turns = np.array([sampler.sample(rng) for _ in range(500)])
+        self.assertTrue(np.any(turns[:, 2] != 0))
+        self.assertTrue(np.all(abs(turns[:, 2]) <= sampler.limits[2]*2/3))
+        for _ in range(CURRICULUM_WINDOW):
+            sampler.record_outcome(True, .9, .8)
+        self.assertEqual(sampler.stage, len(CURRICULUM_STAGES)-1)
+        full = np.array([sampler.sample(rng) for _ in range(500)])
+        self.assertTrue(np.any(abs(full[:, 2]) > sampler.limits[2]*2/3))
+        self.assertEqual(sampler.evaluation_commands(), probes)
 
     def test_disabled_families_and_selected_bands(self):
         sampler = CommandSampler(("forward_backward", "turning"), ("medium",),
@@ -173,7 +173,7 @@ class TrainingCoverageTests(unittest.TestCase):
             env.steps = 39
             with patch.object(env.command_sampler, "sample", return_value=(.02, -.01, .1)):
                 obs, *_ = env.step(np.zeros(12))
-            np.testing.assert_allclose(obs[-5:-2], [.02, -.01, .1])
+            np.testing.assert_allclose(obs[-47+36:-47+39], [.02, -.01, .1])
         finally:
             env.close()
 
@@ -228,7 +228,7 @@ class ControllerPolicyTests(unittest.TestCase):
         panel.buttons["left_button"].setCurrentIndex(1)
         panel.enabled.setChecked(True)
         self.policy = Policy.__new__(Policy)
-        self.policy.document = {"command_space": CommandSampler().metadata()}
+        self.policy.document = {"schema_version": 1, "command_space": CommandSampler().metadata()}
         self.policy.nominal = np.zeros(12)
         self.policy.bounds = np.asarray([self.tab.policy_runner.limits.bounds[s] for s in SERVOS])
         patcher = patch("simulation.policy_runner.Policy", return_value=self.policy)

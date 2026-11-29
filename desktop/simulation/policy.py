@@ -1,6 +1,7 @@
 """Portable, non-executable policy artifacts and shared observation/action rules."""
 
 import json
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -14,11 +15,14 @@ ACTION_SCALE = .35
 POLICY_SPEED = 150
 # A phase clock gives the memoryless policy a gait rhythm. Cadence rises gently
 # with the requested translation/turn so slow steps do not become shuffles.
-GAIT_BASE_HZ = 1.5
-GAIT_SPEED_GAIN = 6.
-GAIT_YAW_GAIN = 1.5
-GAIT_MIN_HZ = 1.2
-GAIT_MAX_HZ = 3.5
+GAIT_BASE_HZ = .8
+GAIT_SPEED_GAIN = 2.
+GAIT_YAW_GAIN = .3
+GAIT_MIN_HZ = .8
+GAIT_MAX_HZ = 1.4
+HISTORY_LENGTH = 4
+FRAME_SIZE = 47
+OBSERVATION_SIZE = HISTORY_LENGTH * FRAME_SIZE
 POLICY_COMMANDS = {
     "policy_forward": (.1, 0., 0.), "policy_backward": (-.1, 0., 0.),
     "policy_left": (0., .05, 0.), "policy_right": (0., -.05, 0.),
@@ -26,25 +30,56 @@ POLICY_COMMANDS = {
 }
 
 
-def gait_frequency(command):
+def projected_gravity(quaternion):
+    """World down in body coordinates; quaternion is ROS x/y/z/w order.
+
+    The IMU must be mounted with its axes aligned to the robot base axes.
+    Heading cancels out, so magnetic heading and world yaw are not required.
+    """
+    q = np.asarray(quaternion, dtype=float)
+    if q.shape != (4,) or not np.isfinite(q).all() or np.linalg.norm(q) < 1e-6:
+        raise ValueError("Invalid IMU orientation quaternion")
+    x, y, z, w = q / np.linalg.norm(q)
+    return np.array([2*(w*y-x*z), -2*(y*z+w*x), 2*(x*x+y*y)-1])
+
+
+class ObservationHistory:
+    """Identical reset padding and frame ordering in training and execution."""
+
+    def __init__(self):
+        self.frames = deque(maxlen=HISTORY_LENGTH)
+
+    def append(self, frame):
+        frame = np.asarray(frame, dtype=np.float32)
+        if frame.shape != (FRAME_SIZE,) or not np.isfinite(frame).all():
+            raise ValueError("Invalid balance observation frame")
+        if not self.frames:
+            self.frames.extend(frame.copy() for _ in range(HISTORY_LENGTH-1))
+        self.frames.append(frame.copy())
+        return np.concatenate(self.frames)
+
+
+def gait_frequency(command, *, legacy=False):
     """Return the commanded gait cadence in cycles per second."""
     command = np.asarray(command, dtype=float)
     if command.shape != (3,) or not np.isfinite(command).all():
         raise ValueError("Gait cadence requires a finite velocity command")
     speed = float(np.linalg.norm(command[:2]))
+    if legacy:
+        return float(np.clip(1.5 + 6.*speed + 1.5*abs(command[2]), 1.2, 3.5))
     cadence = GAIT_BASE_HZ + GAIT_SPEED_GAIN*speed + GAIT_YAW_GAIN*abs(command[2])
     return float(np.clip(cadence, GAIT_MIN_HZ, GAIT_MAX_HZ))
 
 
-def advance_gait_phase(phase, command, dt=PERIOD):
+def advance_gait_phase(phase, command, dt=PERIOD, *, legacy=False):
     """Advance the shared trot clock by one control step."""
     if not np.isfinite(phase) or not np.isfinite(dt) or dt <= 0:
         raise ValueError("Gait phase and interval must be finite and positive")
-    return float((phase + 2*np.pi*gait_frequency(command)*dt) % (2*np.pi))
+    return float((phase + 2*np.pi*gait_frequency(command, legacy=legacy)*dt) % (2*np.pi))
 
 
 def observation(positions, previous_positions, previous_action, command, dt=PERIOD,
-                phase=None):
+                phase=None, gravity=None, angular_velocity=None):
     q = np.asarray(positions, dtype=float)
     if not np.isfinite(dt) or dt <= 0:
         raise ValueError("Observation interval must be positive")
@@ -57,6 +92,13 @@ def observation(positions, previous_positions, previous_action, command, dt=PERI
     if not np.isfinite(phase):
         raise ValueError("Gait phase must be finite")
     clock = np.array([np.sin(phase), np.cos(phase)], dtype=np.float32)
+    if gravity is not None or angular_velocity is not None:
+        gravity = np.asarray(gravity, dtype=float)
+        angular_velocity = np.asarray(angular_velocity, dtype=float)
+        if (gravity.shape != (3,) or angular_velocity.shape != (3,)
+                or not np.isfinite(gravity).all() or not np.isfinite(angular_velocity).all()):
+            raise ValueError("Policy requires finite gravity and body angular velocity")
+        result = np.concatenate((result, gravity, np.clip(angular_velocity/5., -1., 1.)))
     return np.concatenate((result, clock))
 
 
@@ -77,13 +119,15 @@ class Policy:
             raise ValueError("Policy file exceeds 2 MB")
         self.document = doc = json.loads(path.read_text(encoding="utf-8"))
         version = doc.get("schema_version")
-        if (version not in (1, 2) or doc.get("servos") != list(SERVOS)
+        if (version not in (1, 2, 3) or doc.get("servos") != list(SERVOS)
                 or doc.get("signature") != configuration_signature()
                 or doc.get("period") != PERIOD or doc.get("action_scale") != ACTION_SCALE
                 or doc.get("speed") != POLICY_SPEED):
             raise ValueError("Policy does not match this robot's geometry, calibration or control contract")
         # Schema 1 is the legacy 39-input policy; schema 2 adds sin/cos gait phase.
-        self.observation_size = 39 if version == 1 else 41
+        self.observation_size = {1: 39, 2: 41, 3: OBSERVATION_SIZE}[version]
+        if version == 3 and doc.get("observation_contract") != observation_contract():
+            raise ValueError("Policy balance/history contract does not match this controller")
         self.nominal = np.asarray(doc["nominal"], dtype=float)
         self.bounds = np.asarray(doc["bounds"], dtype=float)
         if (self.nominal.shape != (12,) or self.bounds.shape != (12, 2)
@@ -174,13 +218,20 @@ class Policy:
         return np.clip(value, -1, 1)
 
 
+def observation_contract():
+    return {"history_length": HISTORY_LENGTH, "frame_size": FRAME_SIZE,
+            "imu_frame": "base_aligned", "angular_velocity_scale": 5.,
+            "cadence": [GAIT_BASE_HZ, GAIT_SPEED_GAIN, GAIT_YAW_GAIN, GAIT_MAX_HZ]}
+
+
 def export_policy(agent, env, path):
     import torch
 
     layers = [module for module in agent.policy.mlp_extractor.policy_net
               if isinstance(module, torch.nn.Linear)] + [agent.policy.action_net]
     document = {
-        "schema_version": 2, "servos": list(SERVOS), "signature": configuration_signature(),
+        "schema_version": 3, "servos": list(SERVOS), "signature": configuration_signature(),
+        "observation_contract": observation_contract(),
         "period": PERIOD, "action_scale": ACTION_SCALE, "speed": POLICY_SPEED,
         "nominal": env.sim.initial.tolist(), "bounds": env.sim.bounds.tolist(),
         "training_steps": int(agent.num_timesteps),

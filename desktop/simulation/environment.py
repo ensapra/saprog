@@ -8,8 +8,16 @@ import numpy as np
 from .actuator import NO_LOAD_SPEED
 from .engine import Simulation
 from .model import LEGS, SERVOS
-from .policy import (PERIOD, POLICY_SPEED, action_targets, advance_gait_phase,
-                     gait_frequency, observation)
+from .policy import (
+    OBSERVATION_SIZE,
+    PERIOD,
+    POLICY_SPEED,
+    ObservationHistory,
+    action_targets,
+    advance_gait_phase,
+    gait_frequency,
+    observation,
+)
 from .training import (
     DEFAULT_TRAINING_SPEEDS,
     MOTION_GROUPS,
@@ -17,28 +25,20 @@ from .training import (
     CommandSampler,
 )
 
-# Standing still is only correct for a zero velocity command. A requested but
-# undelivered motion must not be paid for by uprightness and a lax tracking exp.
-MOVEMENT_DEFICIT_WEIGHT = 2.
 MOVEMENT_EPS = 1e-3
 
 # Instantaneous velocity can look perfect while the robot oscillates in place.
 # Reward the net distance actually covered in the commanded direction too.
-DIRECTIONAL_PROGRESS_WEIGHT = 1.
 TERMINAL_PROGRESS_WEIGHT = 2.
 SEGMENT_PROGRESS_WEIGHT = 1.5
 COMMAND_SEGMENT_SECONDS = 2.
 NEGATIVE_PROGRESS_WEIGHT = 2.
-COMMAND_SUCCESS_WEIGHT = 2.
-COMMAND_FAILURE_WEIGHT = 3.
 WINDOW_SECONDS = 1.
-WINDOW_PROGRESS_WEIGHT = .5
-SPEED_ERROR_WEIGHT = 1.
 NEAR_FALL_WEIGHT = 2.
 HEIGHT_WEIGHT = .5
 VERTICAL_RATE_WEIGHT = .05
 ANGULAR_ACCEL_WEIGHT = .02
-GAIT_WEIGHT = .4
+GAIT_WEIGHT = .8
 FOOT_SLIP_WEIGHT = .2
 DUTY_TARGET = .5
 # Sim-to-real imperfections are bounded so the task stays learnable.
@@ -198,18 +198,47 @@ def foot_positions(sim, geometries):
 
 
 def contact_states(sim, geometries):
-    """Return which feet currently touch any collision geometry."""
+    """Return feet touching the floor; self collisions are not support."""
     contact_geoms = set()
     contacts = getattr(sim.data, "contact", [])
     for contact in contacts[:getattr(sim.data, "ncon", 0)]:
-        contact_geoms.add(int(contact.geom1))
-        contact_geoms.add(int(contact.geom2))
+        if int(contact.geom1) == sim.floor_id:
+            contact_geoms.add(int(contact.geom2))
+        elif int(contact.geom2) == sim.floor_id:
+            contact_geoms.add(int(contact.geom1))
     return {leg: bool(contact_geoms.intersection(ids.tolist()))
             for leg, ids in geometries.items()}
 
 
+def foot_contact_speeds(sim, geometries):
+    """Horizontal speed of the foot material at actual ground contact points.
+
+    A planted toe can rotate its lower-leg geometry without slipping. Geometry
+    centroid displacement would incorrectly penalize that normal stance motion.
+    """
+    speeds = {leg: [] for leg in geometries}
+    by_geom = {int(geom): leg for leg, ids in geometries.items() for geom in ids}
+    for contact in sim.data.contact[:sim.data.ncon]:
+        if contact.geom1 == sim.floor_id:
+            geom = int(contact.geom2)
+        elif contact.geom2 == sim.floor_id:
+            geom = int(contact.geom1)
+        else:
+            continue
+        if geom not in by_geom:
+            continue
+        velocity = np.zeros(6)
+        sim.mj.mj_objectVelocity(sim.model, sim.data, sim.mj.mjtObj.mjOBJ_GEOM,
+                                 geom, velocity, 0)
+        point_velocity = velocity[3:] + np.cross(
+            velocity[:3], contact.pos-sim.data.geom_xpos[geom])
+        speeds[by_geom[geom]].append(float(np.linalg.norm(point_velocity[:2])))
+    return {leg: float(np.mean(values)) for leg, values in speeds.items() if values}
+
+
 def gait_pattern_terms(contacts, positions, previous_positions, steps, target_speed,
-                       dt=PERIOD):
+                       dt=PERIOD, *, contact_counts=None, phase=0., alternations=0,
+                       contact_speeds=None):
     """Score real footfall patterns: diagonal support, swing, duty and slip."""
     legs = tuple(contacts)
     if not legs:
@@ -231,7 +260,7 @@ def gait_pattern_terms(contacts, positions, previous_positions, steps, target_sp
                              - int(touching.get("back_left", False)))
                          + abs(int(touching.get("back_right", False))
                                - int(touching.get("front_left", False))))/2.
-    coherence = 0. if not support else float(np.clip(
+    pair_coherence = 0. if not support else float(np.clip(
         .5*(abs(diagonal_a-diagonal_b)/2.) + .5*pair_balance, 0., 1.))
     support_score = 1. - min(1., abs(support-2)/2.)
     lowest = min(float(np.asarray(positions.get(leg, np.zeros(3)))[2]) for leg in legs)
@@ -239,14 +268,25 @@ def gait_pattern_terms(contacts, positions, previous_positions, steps, target_sp
              if not touching[leg] and leg in positions]
     clearance = (float(np.mean([ramp(height-lowest, .01, .06) for height in swing]))
                  if swing else 0.)
-    duty_error = float(np.mean([abs(touching[leg]/(max(1, steps)+1) - DUTY_TARGET)
+    # Counts and steps refer to the same rolling window, including this sample.
+    counts = contact_counts if contact_counts is not None else touching
+    duty_error = float(np.mean([abs(counts[leg]/max(1, steps) - DUTY_TARGET)
                                 for leg in legs]))
     duty_score = 1. - min(1., duty_error/(1.-DUTY_TARGET))
-    score = (.35*support_score + .35*coherence + .15*clearance + .15*duty_score)
+    desired_a = np.sin(phase) >= 0.
+    expected = {leg: (desired_a if leg in DIAGONAL_PAIRS[0] else not desired_a)
+                for leg in legs}
+    phase_match = float(np.mean([touching[leg] == expected[leg] for leg in legs]))
+    # Static diagonal support cannot pass as a trot. Two switches establish
+    # that both diagonal pairs have actually taken a stance.
+    coherence = pair_coherence * min(1., alternations/2.) * phase_match
+    score = (.15*support_score + .5*phase_match + .2*clearance + .15*duty_score)
     slip = (float(np.mean([np.linalg.norm((np.asarray(positions[leg])
                                            - np.asarray(previous_positions[leg]))[:2])/dt
                            for leg in legs if touching[leg] and leg in positions
                            and leg in previous_positions])) if support else 0.)
+    if contact_speeds is not None:
+        slip = float(np.mean(list(contact_speeds.values()))) if contact_speeds else 0.
     penalty = FOOT_SLIP_WEIGHT*min(slip/max(target_speed, .05), 1.)
     metrics = {"diagonal_coherence": coherence, "support_contacts": support,
                "swing_clearance": clearance, "duty_error": duty_error,
@@ -261,8 +301,9 @@ class WalkingEnv(gym.Env):
                  motions=MOTION_GROUPS, speed_levels=SPEED_LEVELS,
                  forward_speed=DEFAULT_TRAINING_SPEEDS[0],
                  side_speed=DEFAULT_TRAINING_SPEEDS[1],
-                 turn_speed=DEFAULT_TRAINING_SPEEDS[2], curriculum=False):
+                 turn_speed=DEFAULT_TRAINING_SPEEDS[2], curriculum=False, policy_version=3):
         self.sim = Simulation(profile=profile)
+        self.sim.reset_grounded()
         self.randomize = randomize
         self.max_steps = round(episode_seconds/PERIOD)
         self.substeps = round(PERIOD/self.sim.model.opt.timestep)
@@ -272,7 +313,10 @@ class WalkingEnv(gym.Env):
                                           curriculum=curriculum)
         self.commands = self.command_sampler.evaluation_commands()
         self.action_space = gym.spaces.Box(-1., 1., shape=(12,), dtype=np.float32)
-        self.observation_space = gym.spaces.Box(-np.inf, np.inf, shape=(41,), dtype=np.float32)
+        self.policy_version = policy_version
+        observation_size = {1: 39, 2: 41, 3: OBSERVATION_SIZE}[policy_version]
+        self.observation_space = gym.spaces.Box(-np.inf, np.inf, shape=(observation_size,),
+                                              dtype=np.float32)
         self.base_friction = self.sim.model.geom_friction.copy()
         self.foot_geoms = foot_geometries(self.sim)
         self.window_length = max(1, round(WINDOW_SECONDS/PERIOD))
@@ -280,7 +324,8 @@ class WalkingEnv(gym.Env):
 
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
-        self.sim.reset()
+        self.sim.model.geom_friction[:] = self.base_friction
+        self.sim.reset_grounded()
         if self.randomize:
             self.sim.apply_pose_offset(self.np_random.normal(0., INITIAL_POSE_NOISE, 12))
             self.sim.randomize_dynamics(self.np_random)
@@ -293,17 +338,23 @@ class WalkingEnv(gym.Env):
             self.sim.strength = 1.
             self.position_noise = self.velocity_noise = self.stale_probability = 0.
         self.nominal_height = float(self.sim.data.body("base").xpos[2])
-        self.command = np.asarray((options or {}).get(
-            "command", self.command_sampler.sample(self.np_random)), dtype=float)
+        self.command = np.asarray((options or {})["command"] if "command" in (options or {})
+                                  else self.command_sampler.sample(self.np_random), dtype=float)
         self.fixed_command = "command" in (options or {})
         rotation = self.sim.data.body("base").xmat.reshape(3, 3)
         self.command_world = world_command(self.command, rotation)
         self.progress_sum = self.expected_sum = 0.
+        self.drift_sum = 0.
+        self.command_delivery = []
+        self.episode_gait = []
         self.segment_progress = self.segment_expected = 0.
         self.progress_window = deque(maxlen=self.window_length)
         self.gait_phase = 0.
         self.previous_angular_rate = self.sim.data.qvel[3:5].copy()
         self.contact_counts = {leg: 0 for leg in LEGS}
+        self.contact_window = deque(maxlen=max(1, round(2./PERIOD)))
+        self.last_diagonal = None
+        self.alternations = 0
         self.previous_foot_positions = self._foot_positions()
         self.previous_q = self.sim.positions.copy()
         self.observed_positions = self.previous_q + self.np_random.normal(
@@ -312,10 +363,11 @@ class WalkingEnv(gym.Env):
         self.last_observation = None
         self.previous_action = np.zeros(12)
         self.previous_previous_action = np.zeros(12)
-        self.previous_target = self.sim.initial.copy()
+        self.previous_target = self.sim.positions.copy()
         self.steps = 0
-        obs = observation(self.observed_positions, self.previous_observed_positions,
-                          self.previous_action, self.command, phase=self.gait_phase)
+        self.history = ObservationHistory()
+        obs = self._observation(self.observed_positions, self.previous_observed_positions,
+                                self.previous_action)
         self.last_observation = obs
         return obs, {}
 
@@ -329,12 +381,38 @@ class WalkingEnv(gym.Env):
         """Return (score, slip penalty, metrics) from simulated foot contacts."""
         positions = self._foot_positions()
         contacts = self._contacts()
-        for leg, touching in contacts.items():
-            self.contact_counts[leg] += bool(touching)
+        self.contact_window.append(contacts)
+        self.contact_counts = {leg: sum(sample[leg] for sample in self.contact_window)
+                               for leg in LEGS}
+        active_pair = next((i for i, pair in enumerate(DIAGONAL_PAIRS)
+                            if all(contacts[leg] for leg in pair)
+                            and all(not contacts[leg] for leg in LEGS if leg not in pair)), None)
+        if active_pair is not None:
+            if self.last_diagonal is not None and self.last_diagonal != active_pair:
+                self.alternations += 1
+            self.last_diagonal = active_pair
         score, penalty, details = gait_pattern_terms(
-            contacts, positions, self.previous_foot_positions, self.steps, target_speed)
+            contacts, positions, self.previous_foot_positions, len(self.contact_window), target_speed,
+            contact_counts=self.contact_counts, phase=self.gait_phase,
+            alternations=self.alternations,
+            contact_speeds=foot_contact_speeds(self.sim, self.foot_geoms))
+        details["measured_cadence_hz"] = self.alternations/(2*max(PERIOD, (self.steps+1)*PERIOD))
         self.previous_foot_positions = positions
         return score, penalty, details
+
+    def _observation(self, q, previous_q, action):
+        kwargs = {"phase": self.gait_phase} if self.policy_version >= 2 else {}
+        if self.policy_version >= 3:
+            rotation = self.sim.data.body("base").xmat.reshape(3, 3)
+            gravity = -rotation[2, :].copy()
+            angular_velocity = self.sim.data.qvel[3:6].copy()
+            if self.randomize:
+                gravity += self.np_random.normal(0., .005, 3)
+                gravity /= np.linalg.norm(gravity)
+                angular_velocity += self.np_random.normal(0., .02, 3)
+            kwargs.update(gravity=gravity, angular_velocity=angular_velocity)
+        frame = observation(q, previous_q, action, self.command, **kwargs)
+        return self.history.append(frame) if self.policy_version >= 3 else frame
 
     def _observe(self, action):
         """Build the next policy observation, including bounded sensor imperfection."""
@@ -345,14 +423,17 @@ class WalkingEnv(gym.Env):
             stale = self.np_random.random() < self.stale_probability
         else:
             noisy_positions, stale = true_positions, False
-        if stale and self.last_observation is not None:
-            return self.last_observation
-        obs = observation(noisy_positions, self.observed_positions, action, self.command,
-                          phase=self.gait_phase)
+        if stale:
+            noisy_positions = self.observed_positions.copy()
+        # Keep the action, command and clock current even with stale joint data.
+        obs = self._observation(noisy_positions, self.observed_positions, action)
         if self.randomize and self.velocity_noise:
-            obs[12:24] = np.clip(
-                obs[12:24] + self.np_random.normal(
+            start = len(obs)-47+12 if self.policy_version >= 3 else 12
+            obs[start:start+12] = np.clip(
+                obs[start:start+12] + self.np_random.normal(
                     0., self.velocity_noise/NO_LOAD_SPEED, 12), -1., 1.)
+            if self.policy_version >= 3:
+                self.history.frames[-1][12:24] = obs[start:start+12]
         self.observed_positions = noisy_positions
         self.last_observation = obs
         return obs
@@ -366,11 +447,13 @@ class WalkingEnv(gym.Env):
         rotation = body.xmat.reshape(3, 3)
         velocity = rotation.T @ ((body.xpos-before)/PERIOD)
         yaw_speed = self.sim.data.qvel[5]
-        tracking = np.exp(-np.sum((velocity[:2]-self.command[:2])**2)/.04
-                          -(yaw_speed-self.command[2])**2/.25)
+        tracking = np.exp(-np.sum((velocity[:2]-self.command[:2])**2)
+                          / max(.025, .5*np.linalg.norm(self.command[:2]))**2
+                          -(yaw_speed-self.command[2])**2/.2**2)
         deficit = movement_deficit(self.command, velocity, yaw_speed)
         target_speed = float(np.linalg.norm(self.command[:2]))
-        moving = target_speed > MOVEMENT_EPS
+        translating = target_speed > MOVEMENT_EPS
+        moving = translating or abs(self.command[2]) > MOVEMENT_EPS
         world_displacement = body.xpos - before
         progress, expected = progress_from_step(
             self.command, rotation, world_displacement, self.command_world)
@@ -382,8 +465,9 @@ class WalkingEnv(gym.Env):
         if moving:
             self.progress_window.append(progress_ratio)
         window_ratio = float(np.mean(self.progress_window)) if self.progress_window else 0.
-        success = command_success_gate(progress_ratio, moving)
-        failure = float(np.clip(1. - progress_ratio, 0., 2.)) if moving else 0.
+        success = command_success_gate(progress_ratio, translating)
+        if not translating and moving:
+            success = command_success_gate(yaw_speed/self.command[2])
         speed_error = speed_error_ratio(self.command, velocity)
         truncated = self.steps + 1 >= self.max_steps
         metrics = self.sim.metrics()
@@ -395,40 +479,38 @@ class WalkingEnv(gym.Env):
         upright_gate = .5 + .5*success if moving else 1.
         posture = posture_terms(rotation, metrics["tilt"],
                                 np.linalg.norm(self.sim.data.qvel[3:5]), upright_gate)
-        gait_score, slip_penalty, gait_details = self._gait_terms(target_speed)
-        cadence = gait_frequency(self.command)
+        gait_score, slip_penalty, gait_details = self._gait_terms(
+            max(target_speed, .1*abs(self.command[2])))
+        if moving:
+            delivered = [progress_ratio] if translating else []
+            if abs(self.command[2]) > MOVEMENT_EPS:
+                delivered.append(float(np.clip(yaw_speed/self.command[2], -1., 1.)))
+            self.command_delivery.append(min(delivered))
+            self.episode_gait.append(gait_details["diagonal_coherence"])
+        cadence = gait_frequency(self.command, legacy=self.policy_version == 2)
         body_oscillation = float(np.clip(
             abs(self.sim.data.qvel[2])/.2 + np.linalg.norm(angular_acceleration)/8., 0., 1.))
         stand_penalty = standstill_pose_penalty(
             self.command, self.sim.positions, self.sim.initial)
         action_change = np.asarray(action)-self.previous_action
         action_jerk = action_change-(self.previous_action-self.previous_previous_action)
-        shoulder_velocity = self.sim.velocities[[1, 4, 7, 10]]
-        diagonal_a = float(np.mean(shoulder_velocity[[0, 3]]))
-        diagonal_b = float(np.mean(shoulder_velocity[[1, 2]]))
-        diagonal_phase = abs(diagonal_a-diagonal_b)/(1+abs(diagonal_a)+abs(diagonal_b))
-        diagonal_cohesion = (np.mean((shoulder_velocity[[0, 3]]-diagonal_a)**2)
-                             + np.mean((shoulder_velocity[[1, 2]]-diagonal_b)**2))
         progress_term = weighted_progress(progress_ratio)
         window_term = weighted_progress(window_ratio)
-        tracking_bonus = tracking*(.25 + .75*success) if moving else tracking
-        movement_bonus = (COMMAND_SUCCESS_WEIGHT*success
-                          - COMMAND_FAILURE_WEIGHT*failure
-                          + WINDOW_PROGRESS_WEIGHT*window_term) if moving else 0.
-        oscillation_penalty = .1*body_oscillation if moving else 0.
-        reward = (tracking_bonus + DIRECTIONAL_PROGRESS_WEIGHT*progress_term
-                  + movement_bonus + posture + GAIT_WEIGHT*gait_score
-                  - stability_penalty - slip_penalty - SPEED_ERROR_WEIGHT*speed_error
-                  - oscillation_penalty
-                  - .05*np.mean(np.square(action))
-                  - .18*np.mean(np.square(action_change))
-                  - .12*np.mean(np.square(action_jerk))
-                  + .10*diagonal_phase
-                  - .08*diagonal_cohesion
-                  - .001*np.sum(np.abs(self.sim.data.ctrl*self.sim.data.qvel[self.sim.vadr]))
-                  - stand_penalty
-                  - MOVEMENT_DEFICIT_WEIGHT*deficit
-                  - FALL_PENALTY*fallen)
+        # Bounded positive rewards remove the incentive to terminate an expensive
+        # stream of penalties. Healthy commanded walking pays much more than
+        # standing, while every surviving step remains worth collecting.
+        health = float(np.exp(-min(20., stability_penalty + metrics["tilt"]**2)))
+        task = (1.5*tracking + 1.5*success + .25*progress_term
+                + .25*window_term + GAIT_WEIGHT*gait_score) if moving else (
+                    1.5*tracking + .5*gait_score)
+        costs = (.05*float(np.mean(np.square(np.clip(action, -1, 1))))
+                 + .08*min(4., float(np.mean(np.square(action_change))))
+                 + .04*min(16., float(np.mean(np.square(action_jerk))))
+                 + min(.2, slip_penalty) + .1*min(2., speed_error)
+                 + .1*deficit + min(.2, stand_penalty))
+        reward = float(np.clip(.2 + health*(.4 + task + .2*posture) - costs, .02, 5.))
+        if fallen:
+            reward = -FALL_PENALTY
         # A completed command segment must make net progress before the command
         # changes. This catches policies that rotate between favorable velocity
         # samples but do not actually travel along the requested direction.
@@ -438,23 +520,28 @@ class WalkingEnv(gym.Env):
             segment_ratio = float(np.clip(
                 self.segment_progress/self.segment_expected, -1., 1.))
             segment_bonus = SEGMENT_PROGRESS_WEIGHT*weighted_progress(segment_ratio)
-        reward += segment_bonus
+        if not fallen:
+            reward += max(0., segment_bonus)
         if segment_boundary or truncated:
             self.segment_progress = self.segment_expected = 0.
         # A completed fixed-command episode must finish where it was going, not
         # merely show good instantaneous velocity on the final step.
         if truncated and not fallen and self.fixed_command and self.expected_sum > 0:
             net_ratio = float(np.clip(self.progress_sum/self.expected_sum, -1., 1.))
-            reward += TERMINAL_PROGRESS_WEIGHT*weighted_progress(net_ratio)
+            reward += TERMINAL_PROGRESS_WEIGHT*max(0., net_ratio)
+        drift = standstill_drift(self.command, world_displacement)
+        self.drift_sum += drift
         metrics.update({
             "progress": progress, "expected_progress": expected,
+            "yaw_progress": float(np.sign(self.command[2])*yaw_speed*PERIOD),
             "progress_ratio": progress_ratio, "net_progress": self.progress_sum,
             "expected_total": self.expected_sum, "target_speed": target_speed,
             "body_speed": float(np.linalg.norm(velocity[:2])),
-            "standstill_drift": standstill_drift(self.command, world_displacement),
+            "standstill_drift": drift,
             "near_fall": near_fall, "gait_score": gait_score,
             "gait_percent": round(100*gait_details["diagonal_coherence"]),
-            "cadence_hz": cadence, "gait_phase": self.gait_phase,
+            "cadence_hz": gait_details["measured_cadence_hz"],
+            "target_cadence_hz": cadence, "gait_phase": self.gait_phase,
             "body_oscillation": body_oscillation,
             "segment_progress_bonus": segment_bonus,
             **gait_details,
@@ -464,12 +551,26 @@ class WalkingEnv(gym.Env):
             self.command = np.asarray(self.command_sampler.sample(self.np_random))
             self.command_world = world_command(self.command, rotation)
             self.progress_window.clear()
+        self.gait_phase = advance_gait_phase(self.gait_phase, self.command,
+                                             legacy=self.policy_version == 2)
         obs = self._observe(action)
-        self.gait_phase = advance_gait_phase(self.gait_phase, self.command)
+        metrics["gait_phase"] = self.gait_phase
         self.previous_q = self.sim.positions.copy()
         self.previous_angular_rate = self.sim.data.qvel[3:5].copy()
         self.previous_previous_action = self.previous_action.copy()
         self.previous_action = np.clip(action, -1, 1)
         self.previous_target = targets
         self.steps += 1
+        if (fallen or truncated) and not self.fixed_command:
+            self.command_sampler.record_outcome(
+                not fallen, (float(np.mean(self.command_delivery)) if self.command_delivery
+                             else float(self.drift_sum <= .02)),
+                float(np.mean(self.episode_gait)) if self.episode_gait else 0.)
+        metrics["curriculum_stage"] = self.command_sampler.stage
         return obs, reward, bool(fallen), truncated, metrics
+
+    def get_curriculum_state(self):
+        return self.command_sampler.state()
+
+    def restore_curriculum_state(self, state):
+        self.command_sampler.restore(state)

@@ -158,63 +158,71 @@ and use a new output path instead of comparing incompatible experiments. Use a
 separate output path for independent runs; do not run two trainers against one path.
 
 Every 25,000 transitions (rounded to a rollout boundary), evaluation runs the
-**shared environment's complete deterministic 55-probe set** with the same reward
-used during training, deterministic policy actions, and two fixed randomization
-seeds per command. The report keeps mean return, episode length and termination
-rate, plus fall-free percentage, directional progress percentage, net and
-expected progress, mean and target horizontal speed and zero-command drift, both
-per command and in aggregate. Moving commands also report contact-based diagonal
-gait coherence, grounded-foot slip, commanded cadence, body oscillation and duty
-error. The best policy is still selected by a `selection_score` of **60%
-directional progress + 30% fall-free episodes + 10% stand stability** (drift
-compared with a 0.02 m scale); mean return is recorded for continuity but does
-not decide the winner. Incomplete evaluations never qualify.
+shared environment's complete deterministic probe set (55 commands with all
+families and bands enabled), deterministic actions, and two fixed randomization
+seeds per command. Progress is divided by the distance requested for the **full
+10-second episode**, including time lost to an early fall. Turning commands also
+report signed yaw progress against the full requested rotation; ignoring yaw
+fails the turning gate. Standstill drift is evaluated only for zero commands.
 
-Acceptance is logged separately from selection. `deployment_gates()` records a
-`pass` flag plus individual `complete_sweep`, `directional_progress`,
-`every_direction`, `fall_free`, `standstill`, `diagonal_gait`, `foot_slip` and
-`body_oscillation` checks. Their current thresholds are 70% aggregate progress,
-at least 50% in every moving direction, 95% fall-free, at most 0.02 m standstill
-drift, at least 60% diagonal coherence, at most 0.03 m/s grounded-foot slip and
-at most 0.3 body oscillation. Gait gates are measured only on moving commands
-and never affect `selection_score`. Gates are persisted in
-`walk.json.best-evaluation.json` and each `walk.json.evaluations.jsonl` row and
-printed with every evaluation. Passing them is still a simulation measurement,
-not hardware certification.
+Checkpoint selection ranks policies that pass all acceptance gates first, then
+fall-free percentage, then bounded progress, gait and standing quality. A one
+percentage point survival improvement beats every possible quality improvement;
+overspeed cannot compensate for falling. Incomplete evaluations never qualify.
+A file marked "best" can still be an unsuccessful candidate: inspect its `gates`.
 
-Rollouts may use an internal curriculum; evaluation never does. The optional
-sampler advances at 400, 1,200, 2,500 and 5,000 internal samples: standstill and
-slow cardinal motion, a small nonzero command that teaches the diagonal gait
-without large travel, all slow/medium horizontal directions, slow/medium turns
-with combined motion, then the full continuous distribution. These thresholds
-do not change the deterministic probes, the command space or the per-command
-report. The command space remains shared across all directions.
+`deployment_gates()` requires complete coverage, 70% aggregate translation
+progress, at least 50% progress in every translation and turning direction,
+95% fall-free episodes, at most 0.02 m standstill drift, 60% diagonal gait
+coherence, at most 0.03 m/s foot slip, and at most 0.3 body oscillation. Reports
+persist the individual gates and their combined `pass` result. Passing these
+checks is a simulation measurement, not hardware certification.
 
-The shared reward now gates tracking and uprightness by delivered command
-success: an idle or backward policy cannot collect the full bonuses just for
-holding a level pose. Backward progress is penalized twice as strongly as
-forward progress is rewarded, and a rolling one-second progress window catches
-short bursts that end near the start. Each completed two-second command segment
-also earns a net-progress bonus/penalty, so a policy cannot move only around
-resets or command changes; a completed fixed-command episode receives a further
-net-progress bonus/penalty. Near-fall tilt/height, vertical speed and angular
-acceleration are shaped before the hard fall threshold. Foot contacts score
-diagonal support, left/right balance, swing clearance and duty cycle; dragging
-a grounded foot is penalized. Absolute horizontal speed error is penalized
-against the requested magnitude, so unbounded speed is not the goal. Progress is
-measured in the world for pure translation and in the body frame when translation
-is combined with yaw, so a commanded curve is judged correctly. Together these
-terms make sustained motion along the requested direction worth more than
-standing still, oscillating or merely matching instantaneous velocity.
+The rollout curriculum starts with standing, then forward motion (or the first
+enabled motion family), all translation directions, slow turns, and full command
+coverage. It advances only after a rolling window of 40 episodes has at least
+95% survival and standing must keep drift below 0.02 m in at least 95% of
+episodes; stages after standing require mean delivered progress of at
+least 60% and diagonal gait coherence of at least 50%. Repeated failures cannot
+unlock harder commands. Curriculum state is saved with the PPO checkpoint and
+restored on resume, including when worker count changes. Evaluation always tests
+full coverage, regardless of the current curriculum stage.
 
-Training adds bounded sim-to-real randomization: per-joint strength, command
-latency and deadband, base mass and centre of mass, floor contact stiffness and
-friction, small initial-pose offsets, position/velocity noise and occasional
-stale feedback. A shared gait clock adds `sin(phase)` and `cos(phase)` to the
-observation; cadence follows the commanded translation and yaw, and the runtime
-uses the same clock as training. Because `evaluation_contract()` hashes the
-shared task sources and `evaluation_version` is now 3, older checkpoints cannot
-be resumed or compared; use a fresh output path for a new run.
+Policy episodes start from a cached, settled nominal stand with ground contact
+and zero velocity. The height reference is this grounded stand, rather than an
+airborne spawn. The interactive **Reset / drop** control retains its torque-free
+drop behavior; **Test all directions** uses the grounded policy reset.
+
+The reward is bounded and positive for every surviving step. Healthy command
+tracking, delivered directional progress, and alternating diagonal footfalls
+pay more than remaining stationary; a fall gives -5 and ends the episode.
+This removes the incentive to avoid a stream of negative rewards by collapsing.
+Tracking tolerances scale with requested speed. Height, tilt, vertical motion,
+angular acceleration, action changes, speed error and slip reduce the score.
+Completed command segments and fixed-command episodes add positive bonuses for
+net progress. Pure translation is judged along its initial world direction;
+translation combined with turning is judged in the moving body frame.
+
+Gait scoring checks floor contact only, target diagonal stance/swing phases,
+swing clearance, and duty cycle over a rolling two-second contact history.
+Static diagonal support cannot count as a trot: measured coherence requires
+actual changes between the diagonal support pairs. Foot slip uses velocity at
+actual contact points, so rotating a lower-leg mesh about a planted toe does not
+count as sliding. Reported cadence measures diagonal-pair transitions; the
+target clock frequency is logged separately. The clock runs from 0.8 to 1.4 Hz
+to keep stepping compatible with the AX speed-150 target limit.
+
+Training randomizes bounded joint strength, latency/deadband, base mass and
+centre of mass, floor stiffness/friction, initial pose, sensor noise and stale
+joint feedback. A stale joint sample does not freeze the command, previous action
+or gait clock. Training and runtime use the same four-frame observation history,
+reset padding, and clock update order.
+
+**Start a fresh run at the default `policies/walk-v3.json` path.** New runs refuse
+to overwrite existing outputs. Schema 1/2 policies remain available for legacy
+inference, but cannot initialize the new balance/history actor. Evaluation
+protocol version 4 and the task-source fingerprint prevent resuming incompatible
+checkpoints. Existing `walk.json` artifacts are not migrated or overwritten.
 
 Artifacts for an output named `walk.json` are:
 
@@ -294,7 +302,7 @@ evaluation score.
 The same **Per-direction policy results** table in the **Walking / RL** tab fills
 in as the sweep runs, although it stays disabled unless a training process is
 active. It shows velocity tracking, directional progress %, net travel in metres,
-mean and target horizontal speed, gait %, grounded-foot slip, commanded cadence,
+mean and target horizontal speed, gait %, grounded-foot slip, measured cadence,
 body oscillation and fall-free percentage for each command, including the
 zero-command standstill probe. **Stop policy** ends both the single-command
 runner and the manual sweep; enabling the live preview or stopping the
@@ -306,7 +314,7 @@ Equivalent PowerShell command (continuous):
 
 ```powershell
 $env:PYTHONPATH = 'desktop'
-python -m simulation.train --workers 0 --device auto --seed 0 --output policies/walk.json `
+python -m simulation.train --workers 0 --device auto --seed 0 --output policies/walk-v3.json `
   --forward-speed 0.1 --side-speed 0.05 --turn-speed 0.4
 ```
 
@@ -326,31 +334,25 @@ omit either option to use all of its choices. No pretrained or hardware-certifie
 walking policy is bundled.
 
 The Gymnasium task has twelve continuous actions, a 50 ms control period and
-1 ms physics steps. New policies use 41 observations: twelve logical positions,
-finite-difference joint velocities, previous actions, requested forward/side/yaw
-velocity and `sin(phase)`/`cos(phase)` from a shared gait clock. Legacy 39-input
-policies remain loadable for inference, but they do not see the gait phase. The
-task requires no synthetic root velocity or optional IMU input on hardware.
+1 ms physics steps. Schema 3 uses four frames of 47 values (188 inputs total):
+twelve logical positions, twelve finite-difference joint velocities, twelve
+previous actions, three command components, body-frame projected gravity,
+three angular velocities scaled by 5 rad/s, and sine/cosine gait phase. The
+47-value frames are ordered oldest to newest and padded with the initial frame
+at reset. History gives the actor a short window for estimating motion; there
+is no synthetic root velocity or foot-contact input on hardware.
 
-Reward uses simulator-only body velocity tracking, base levelness, action
-smoothness and motor work, net directional displacement, its completed-episode
-total and a bonus/penalty for net progress in each two-second command segment;
-falling ends an episode. A movement-deficit term penalizes an unmet nonzero
-translation or yaw request, so standing still is not rewarded when motion is
-requested. Tracking and upright bonuses are gated by delivered progress,
-backward progress costs more than forward progress earns, and a rolling
-one-second window rewards sustained travel rather than a final-position
-coincidence. Speed error is measured against the requested magnitude, not the
-largest speed the policy can produce. Near-fall tilt/height, vertical rate and
-angular acceleration are penalized before the hard fall threshold. Foot contacts
-contribute diagonal-support, balance, swing-clearance and duty-cycle terms,
-while grounded-foot slip is penalized. The top/base is kept flat by a strong
-upright reward, a continuous tilt penalty, roll/pitch-rate damping and a larger
-fall penalty. With a zero command the policy is also penalized for departing
-from the nominal stand pose, so it settles upright instead of going limp or
-flipping. The reward discourages action jerk and encourages opposite-phase
-diagonal shoulder motion, corresponding to a trot-like dog gait, while
-penalizing splitting within each diagonal pair.
+Schema 3 execution requires fresh, timestamp-compatible joint feedback plus
+`/saprog/imu/data_raw` and `/saprog/imu/orientation`. The simulator supplies these
+same topics. Missing, invalid, stale or unsynchronized IMU samples stop output.
+The IMU axes must be aligned with the robot base axes: the current provider has
+no measured mounting transform. Verify mounting before physical use. Projected
+gravity ignores world heading and does not require a magnetometer. Schema 1/2
+policies keep their legacy joint-only input contracts.
+
+The reward and evaluation rules above apply to both training and the headless
+preview. Standing is a valid survival baseline, but a requested gait earns
+substantially more when it actually delivers motion without falling.
 
 Rollouts vary bounded motor strength, command latency/deadband, base mass and
 centre of mass, floor contact stiffness and friction, initial pose, sensor noise
@@ -360,10 +362,10 @@ configurable compliance, as described below.
 
 Each action offsets the nominal pose by at most 0.35 radians. The shared action
 adapter limits target changes to the equivalent of AX speed 150 and clips to the
-valid bounds. Exported JSON uses schema 2 with a small 41/64/64/12 tanh network,
+valid bounds. Exported JSON uses schema 3 with a 188/64/64/12 tanh network,
 servo order, bounds, nominal pose, control period and robot/configuration
 fingerprint. Schema 1 exports with 39 inputs are still accepted by the runtime;
-new training always writes schema 2. Runtime inference uses NumPy and advances
+new training always writes schema 3. Runtime inference uses NumPy and advances
 the gait clock identically to training; it does not deserialize Python code or
 require PyTorch. Changing the URDF, hardware YAML or shared calibration
 invalidates the policy.
@@ -429,16 +431,15 @@ Legacy schema 1 policy files still run with continuous commands. Their command
 metadata supplies conservative component limits; files without it use the
 original default speeds. Compatibility does not make an older policy trained
 only on cardinal directions competent at diagonals or combined turns, and it
-does not add the gait phase to its observations. Continue training with all
-motion families and speed bands to export schema 2, then check tracking, net
+does not add the gait phase to its observations. Start a new output run to train
+schema 3, then check tracking, net
 directional progress, gait metrics and balance in simulation before physical
 use. Checkpoints from older task/evaluation contracts cannot be resumed.
 
 This provides a shared execution interface, not a guarantee of physical balance.
 The controller's assumptions need validation against the actual supported robot
-before unrestricted walking. In particular, proprioception-only policies cannot
-directly observe body tilt, and simulated collision geometry and motor response
-are approximations.
+before unrestricted walking. IMU mounting, simulated collision geometry and motor
+response require validation against the physical robot.
 
 ## Model fidelity and performance
 
@@ -506,12 +507,12 @@ Run `python -m unittest discover -s desktop/tests`. The optional
 [MuJoCo tests](../desktop/tests/test_mujoco.py) exercise actual physics: all-leg
 frame agreement with calibrated IK, unchanged parent relationships, coupling
 under actuation, bounded torque/speed, gravity/contact, reset and consistency at
-1 ms versus 2 ms. They also cover schema 2 export/import, 41-input PPO inference
+1 ms versus 2 ms. They also cover schema 3 export/import, 188-input PPO inference
 and the shared gait clock. Qt tests cover pause, reset, existing sequence replay,
 destination switching, cancellation, absence of hardware startup, the eleven
 per-direction table columns and gait status text. RL checks cover Gymnasium
 compatibility, reward signs, two-second segment progress, curriculum stages, gait
-metric aggregation, acceptance gates, evaluation version 3, live preview and
+metric aggregation, acceptance gates, evaluation version 4, live preview and
 manual sweeps, stale-feedback stops and checkpoint recovery.
 
 The official evaluation and the full live preview deliberately keep **all 55

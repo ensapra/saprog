@@ -1,14 +1,15 @@
 """Continuous walking command distribution and legacy directional anchors."""
 
 import math
+from collections import deque
 from pathlib import Path
 
 MOTION_GROUPS = ("forward_backward", "side_to_side", "turning")
 SPEED_LEVELS = ("slow", "medium", "fast")
 SPEED_FACTORS = {"slow": 1 / 3, "medium": 2 / 3, "fast": 1.}
-# Internal sample counts for the optional curriculum: stand/cardinal, in-place
-# diagonal gait, translation, slow turns, then full coverage. Evaluation is unaffected.
-CURRICULUM_STAGES = (400, 1200, 2500, 5000)
+# Curriculum advancement requires demonstrated competence, never elapsed samples.
+CURRICULUM_WINDOW = 40
+CURRICULUM_STAGES = ("stand", "forward", "translation", "slow_turns", "full")
 DEFAULT_TRAINING_SPEEDS = (.1, .05, .4)
 MAX_TRAINING_SPEEDS = (.2, .05, .4)
 
@@ -71,6 +72,33 @@ class CommandSampler:
                                 DEFAULT_TRAINING_SPEEDS, MOTION_GROUPS))
         self.curriculum = bool(curriculum)
         self.sample_count = 0
+        self.stage = 0
+        self.outcomes = deque(maxlen=CURRICULUM_WINDOW)
+
+    def record_outcome(self, survived, progress, gait):
+        if not self.curriculum or self.stage == len(CURRICULUM_STAGES)-1:
+            return
+        self.outcomes.append((bool(survived), float(progress), float(gait)))
+        if len(self.outcomes) < CURRICULUM_WINDOW:
+            return
+        survival = sum(row[0] for row in self.outcomes)/len(self.outcomes)
+        progress = sum(row[1] for row in self.outcomes)/len(self.outcomes)
+        gait = sum(row[2] for row in self.outcomes)/len(self.outcomes)
+        competent = progress >= .95 if self.stage == 0 else progress >= .6 and gait >= .5
+        if survival >= .95 and competent:
+            self.stage += 1
+            self.outcomes.clear()
+
+    def state(self):
+        return {"stage": self.stage, "sample_count": self.sample_count,
+                "outcomes": list(self.outcomes)}
+
+    def restore(self, state):
+        self.stage = int(state["stage"])
+        self.sample_count = int(state["sample_count"])
+        self.outcomes = deque(state["outcomes"], maxlen=CURRICULUM_WINDOW)
+        if not 0 <= self.stage < len(CURRICULUM_STAGES):
+            raise ValueError("Invalid curriculum stage")
 
     def factor(self, rng, levels=None):
         levels = levels or self.speed_levels
@@ -105,27 +133,21 @@ class CommandSampler:
         return (x, y, yaw)
 
     def _curriculum_sample(self, rng):
-        count = self.sample_count
-        if count < CURRICULUM_STAGES[0]:
-            if rng.random() < .25 or not any(self.limits[:2]):
-                return (0., 0., 0.)
-            axis = 0 if self.limits[0] else 1
-            radius = rng.uniform(.1, 1/3)
-            value = self.limits[axis]*radius*rng.choice((-1, 1))
-            return (value, 0., 0.) if axis == 0 else (0., value, 0.)
-        if count < CURRICULUM_STAGES[1]:
-            # Small nonzero commands teach the diagonal gait without large travel.
-            if rng.random() < .15 or not any(self.limits[:2]):
-                return (0., 0., 0.)
-            axis = 0 if self.limits[0] else 1
-            value = self.limits[axis]*rng.uniform(.05, .2)*rng.choice((-1, 1))
-            return (value, 0., 0.) if axis == 0 else (0., value, 0.)
-        if count < CURRICULUM_STAGES[2]:
+        if self.stage == 0:
+            return (0., 0., 0.)
+        if self.stage == 1:
+            # Forward first (or the sole enabled motion family).
+            factor = rng.uniform(.2, 1/3)
+            axis = next(index for index, limit in enumerate(self.limits) if limit)
+            command = [0., 0., 0.]
+            command[axis] = self.limits[axis]*factor
+            return tuple(command)
+        if self.stage == 2 and any(self.limits[:2]):
             if rng.random() < .15 or not any(self.limits[:2]):
                 return (0., 0., 0.)
             x, y = self._translation(rng, ("slow", "medium"))
             return (x, y, 0.)
-        if count < CURRICULUM_STAGES[3]:
+        if self.stage < 4:
             if rng.random() < .1:
                 return (0., 0., 0.)
             if self.limits[2] and rng.random() < .25:

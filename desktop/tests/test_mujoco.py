@@ -535,28 +535,28 @@ class PolicyContractTests(unittest.TestCase):
     @unittest.skipUnless(HAS_MUJOCO and importlib.util.find_spec("stable_baselines3"),
                          "Install optional RL dependencies")
     def test_gym_contract_and_export_matches_ppo_inference(self):
+        import torch
         from simulation.environment import WalkingEnv
         from simulation.policy import export_policy
         from simulation.train import initialize_actor_from_policy
         from stable_baselines3 import PPO
         from stable_baselines3.common.env_checker import check_env
-        import torch
 
         env = WalkingEnv(randomize=False)
         check_env(env)
-        self.assertEqual(tuple(env.observation_space.shape), (41,))
+        self.assertEqual(tuple(env.observation_space.shape), (188,))
         agent = PPO("MlpPolicy", env, seed=7, n_steps=8, batch_size=4, device="cpu",
                     policy_kwargs={"net_arch": {"pi": [64, 64], "vf": [64, 64]}})
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "export.json"
             export_policy(agent, env, path)
             document = json.loads(path.read_text())
-            self.assertEqual(document["schema_version"], 2)
-            self.assertEqual(np.asarray(document["layers"][0]["weight"]).shape, (64, 41))
+            self.assertEqual(document["schema_version"], 3)
+            self.assertEqual(np.asarray(document["layers"][0]["weight"]).shape, (64, 188))
             self.assertEqual(document["training_commands"],
                              [list(command) for command in env.commands])
             policy = Policy(path)
-            self.assertEqual(policy.observation_size, 41)
+            self.assertEqual(policy.observation_size, 188)
             warm_agent = PPO("MlpPolicy", env, seed=8, n_steps=8, batch_size=4, device="cpu",
                              policy_kwargs={"net_arch": {"pi": [64, 64], "vf": [64, 64]}})
             self.assertEqual(initialize_actor_from_policy(warm_agent, policy, torch),

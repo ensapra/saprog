@@ -26,14 +26,14 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
-    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
-from simulation.model import BOUNDS, ROOT, bounds_profile
 from simulation.live_policy import LivePolicyEvaluation
+from simulation.model import BOUNDS, ROOT, bounds_profile
 from simulation.policy_runner import PolicyRunner
 from simulation.policy_sweep import PolicySweep
 from simulation.resources import available_cpus, worker_count
@@ -281,7 +281,7 @@ class MuJoCoTab(QWidget):
         learning = QWidget()
         learning_form = self.learning_form = QFormLayout(learning)
         self.bounds = self.path_field(learning_form, "Training bounds profile", BOUNDS, "JSON (*.json)")
-        self.policy_path = self.path_field(learning_form, "Policy export / playback", ROOT / "policies/walk.json", "JSON (*.json)")
+        self.policy_path = self.path_field(learning_form, "Policy export / playback", ROOT / "policies/walk-v3.json", "JSON (*.json)")
         self.policy_path.setToolTip(
             "One shared, command-conditioned exported policy is trained across the selected "
             "motions, speed bands, standstill and command transitions. Training uses the selected "
@@ -571,6 +571,8 @@ class MuJoCoTab(QWidget):
         for index, row in enumerate(rows):
             command = row["command"]
             progress = row.get("progress_percent")
+            if progress is None:
+                progress = row.get("yaw_progress_percent")
             moving = progress is not None
             distance = row["net_progress"] if moving else row["standstill_drift"]
             distance_text = f"{distance:+.3f}" if moving else f"{distance:.3f}"
@@ -897,7 +899,8 @@ class MuJoCoTab(QWidget):
                         f"{record.get('elapsed_seconds', 0):,.0f}s elapsed · "
                         f"{record.get('lifetime_steps', completed):,} lifetime steps · "
                         f"Best selection: {record.get('best_selection')} · "
-                        f"Best return: {record.get('best_return')}")
+                        f"Best return: {record.get('best_return')} · "
+                        f"Curriculum: {', '.join(record.get('curriculum', [])) or 'initializing'}")
                 if self.stop_file is not None and self.stop_file.exists():
                     phase = "Stopping / exporting"
                 self.show_training_progress(phase)
