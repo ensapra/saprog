@@ -10,15 +10,20 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from simulation.environment import WalkingEnv  # noqa: E402
+from simulation.environment import NEAR_FALL_HEIGHT_DROP, WalkingEnv  # noqa: E402
 from simulation.policy import (  # noqa: E402
     GAIT_PRIOR_LIFT,
     GAIT_PRIOR_STANCE_OFFSET,
+    GAIT_PRIOR_STANCE_PUSH,
     GAIT_PRIOR_STRIDE,
     PERIOD,
+    POLICY_SPEED,
+    SPEED_UNIT,
     action_targets,
+    gait_frequency,
     gait_prior,
     gait_prior_contract,
+    gait_prior_stance,
 )
 
 
@@ -26,30 +31,47 @@ class GaitPriorTests(unittest.TestCase):
     def test_standstill_has_no_prior(self):
         np.testing.assert_array_equal(gait_prior(math.pi/2, (0., 0., 0.)), np.zeros(12))
 
-    def test_stance_offset_shifts_feet_forward_only_while_moving(self):
+    def test_stance_correction_applies_only_while_moving(self):
         # Standstill reward scores the pose against the initial stand, so the
-        # offset must not leak into a zero command.
+        # correction must not leak into a zero command.
         for phase in (0., 1., math.pi):
             np.testing.assert_array_equal(gait_prior(phase, (0., 0., 0.)), np.zeros(12))
         stride = np.asarray(GAIT_PRIOR_STRIDE)
-        offset = GAIT_PRIOR_STANCE_OFFSET*stride
-        # Phase 0: both pairs between swings, so every foot carries the full
-        # forward offset on top of a direction-mirrored stride.
-        forward = gait_prior(0., (.1, 0., 0.)).reshape(4, 3) - offset
-        backward = gait_prior(0., (-.1, 0., 0.)).reshape(4, 3) - offset
-        np.testing.assert_allclose(forward, -backward)
-        # Sideways (no stride): every foot is shifted forward by the offset,
-        # the swing pair at the top of its arc additionally lifted.
+        lift = np.asarray(GAIT_PRIOR_LIFT)
+        stance = gait_prior_stance().reshape(4, 3)
+        # Every foot shifts forward; only the front legs (FR, FL) are pushed straighter.
+        for leg, push in enumerate(GAIT_PRIOR_STANCE_PUSH):
+            np.testing.assert_allclose(stance[leg],
+                                       GAIT_PRIOR_STANCE_OFFSET*stride - push*lift)
+        self.assertGreater(GAIT_PRIOR_STANCE_PUSH[0], 0)
+        self.assertEqual(GAIT_PRIOR_STANCE_PUSH[0], GAIT_PRIOR_STANCE_PUSH[2])
+        self.assertEqual(GAIT_PRIOR_STANCE_PUSH[1], 0)
+        self.assertEqual(GAIT_PRIOR_STANCE_PUSH[3], 0)
+        # Sideways (no stride): standing legs hold just the correction, the
+        # swing pair at the top of its arc is lifted on top of it.
         sideways = gait_prior(math.pi/2, (0., .05, 0.)).reshape(4, 3)
-        np.testing.assert_allclose(sideways[[0, 3]], [offset]*2)
-        np.testing.assert_allclose(sideways[[1, 2]], [np.asarray(GAIT_PRIOR_LIFT) + offset]*2)
-        self.assertEqual(gait_prior_contract()["stance_offset"], GAIT_PRIOR_STANCE_OFFSET)
+        np.testing.assert_allclose(sideways[[0, 3]], stance[[0, 3]])
+        np.testing.assert_allclose(sideways[[1, 2]], stance[[1, 2]] + lift)
+        contract = gait_prior_contract()
+        self.assertEqual(contract["stance_offset"], GAIT_PRIOR_STANCE_OFFSET)
+        self.assertEqual(contract["stance_push"], list(GAIT_PRIOR_STANCE_PUSH))
+
+    def test_constant_stance_keeps_prior_within_servo_slew(self):
+        # A correction that changes within the cycle adds joint speed the
+        # servos cannot follow; the constant one leaves the original margin.
+        increment = POLICY_SPEED*SPEED_UNIT*PERIOD
+        for command in ((.1, 0., 0.), (-.1, 0., 0.), (.05, 0., 0.), (0., 0., .4)):
+            step = 2*math.pi*gait_frequency(np.asarray(command))*PERIOD
+            phases = np.linspace(0., 2*math.pi, 2001)
+            values = np.array([gait_prior(p, command) for p in phases])
+            rate = np.abs(np.diff(values, axis=0)).max()/(phases[1]-phases[0])*step
+            self.assertLessEqual(rate, increment, command)
 
     def test_diagonal_pairs_swing_in_antiphase(self):
         # sin(phase) > 0: front_right/back_left stand, back_right/front_left swing.
         # A pure sideways command lifts without any fore/aft stride.
-        # Every leg also carries the constant stance offset while moving.
-        offset = GAIT_PRIOR_STANCE_OFFSET*np.asarray(GAIT_PRIOR_STRIDE)
+        # Every leg also carries the constant stance correction while moving.
+        offset = gait_prior_stance().reshape(4, 3)
         lifted = gait_prior(math.pi/2, (0., .05, 0.)).reshape(4, 3) - offset
         np.testing.assert_allclose(lifted[[1, 2]], [GAIT_PRIOR_LIFT]*2)
         np.testing.assert_allclose(lifted[[0, 3]], np.zeros((2, 3)), atol=1e-12)
@@ -59,9 +81,9 @@ class GaitPriorTests(unittest.TestCase):
 
     def test_stride_follows_commanded_direction_and_turn(self):
         stride = np.asarray(GAIT_PRIOR_STRIDE)
-        offset = GAIT_PRIOR_STANCE_OFFSET*stride
+        offset = gait_prior_stance().reshape(4, 3)
         # phase 0: front_right/back_left mid-stance with feet forward for +x.
-        # The constant stance offset is direction-independent; the rest mirrors.
+        # The constant stance correction is direction-independent; the rest mirrors.
         forward = gait_prior(0., (.1, 0., 0.)).reshape(4, 3) - offset
         backward = gait_prior(0., (-.1, 0., 0.)).reshape(4, 3) - offset
         np.testing.assert_allclose(forward, -backward)
@@ -77,10 +99,16 @@ class GaitPriorTests(unittest.TestCase):
         self.addCleanup(env.close)
         for command in ((.1, 0., 0.), (-.1, 0., 0.)):
             env.reset(options={"command": command})
+            heights = []
             for _ in range(round(6./PERIOD)):
                 _, _, terminated, _, info = env.step(np.zeros(12))
                 self.assertFalse(terminated)
+                heights.append(env.sim.metrics()["height"])
             self.assertGreater(info["net_progress"], 0., command)
+            # Settled gait stays out of the near-fall height band instead of
+            # sinking onto the shins (the uncorrected prior sagged ~40 mm).
+            settled = np.mean(heights[len(heights)//2:])
+            self.assertLess(env.nominal_height - settled, NEAR_FALL_HEIGHT_DROP, command)
 
     def test_prior_shifts_targets_before_slew_and_bounds(self):
         bounds = np.tile([-1., 1.], (12, 1))

@@ -35,16 +35,21 @@ GAIT_PRIOR_MAX_STRIDE = .025
 # Lateral distance from the body centre to the feet, used to turn by striding
 # the left and right sides at different speeds.
 GAIT_PRIOR_HALF_WIDTH = .108
-# Constant fore/aft foot offset (m, +x toward the front) applied to all legs
-# while moving. Without it the front x3 servos (reduced torque) saturate and
-# lag their targets, so the nose collapses forward, worst when walking
-# backward. Moving the feet slightly forward puts support under the centre of
-# mass: a zero-action sweep found +10..15 mm removes the falls in both
-# directions, while +20 mm starts tipping forward walking over. It costs some
-# open-loop swing clearance; raising the lift to compensate exceeded the servo
-# slew limit on ~40% of steps, so the policy is left to add clearance itself.
+# Constant stance correction applied to every leg while moving (never at
+# standstill, whose reward scores the pose against the initial stand).
+# The front x3 servos run at reduced torque and lag their targets under load,
+# so the open-loop trot pitched nose-down and, as the lift folded the knees
+# faster than they could re-extend, sank about 40 mm onto the shins.
+# - Fore/aft foot offset (m, +x toward the front): +12.5 mm stops the nose-down
+#   falls (+20 mm starts tipping forward walking over).
+# - Leg-extension push as a multiple of -GAIT_PRIOR_LIFT, per leg in SERVOS
+#   order: pushing the front legs straighter halves the sag (~15-20 mm) with
+#   no falls; pushing the back legs too tips the body forward onto the weak
+#   front. Kept constant: a push that fades during swing roughly doubles the
+#   per-step joint change and exceeds the servo slew limit.
 GAIT_PRIOR_STANCE_OFFSET = .0125
-GAIT_PRIOR_VERSION = 3
+GAIT_PRIOR_STANCE_PUSH = (1.2, 0., 1.2, 0.)
+GAIT_PRIOR_VERSION = 4
 # Leg order follows SERVOS: front_right, back_right, front_left, back_left.
 # The front_right/back_left pair stands while sin(phase) >= 0.
 _GAIT_PRIOR_PAIR = np.array([1., -1., -1., 1.])
@@ -191,14 +196,22 @@ def gait_prior(phase, command):
     stride = np.clip(leg_speed/(2*frequency), -GAIT_PRIOR_MAX_STRIDE, GAIT_PRIOR_MAX_STRIDE)
     reach = stride*_GAIT_PRIOR_PAIR*np.cos(phase)
     return (np.kron(lift, np.asarray(GAIT_PRIOR_LIFT))
-            + np.kron(reach + GAIT_PRIOR_STANCE_OFFSET, np.asarray(GAIT_PRIOR_STRIDE)))
+            + np.kron(reach, np.asarray(GAIT_PRIOR_STRIDE))
+            + gait_prior_stance())
+
+
+def gait_prior_stance():
+    """Constant per-joint stance correction the moving trot is built around."""
+    return (np.kron(np.full(4, GAIT_PRIOR_STANCE_OFFSET), np.asarray(GAIT_PRIOR_STRIDE))
+            - np.kron(np.asarray(GAIT_PRIOR_STANCE_PUSH), np.asarray(GAIT_PRIOR_LIFT)))
 
 
 def gait_prior_contract():
     return {"version": GAIT_PRIOR_VERSION, "lift": list(GAIT_PRIOR_LIFT),
             "stride": list(GAIT_PRIOR_STRIDE), "max_stride": GAIT_PRIOR_MAX_STRIDE,
             "half_width": GAIT_PRIOR_HALF_WIDTH,
-            "stance_offset": GAIT_PRIOR_STANCE_OFFSET}
+            "stance_offset": GAIT_PRIOR_STANCE_OFFSET,
+            "stance_push": list(GAIT_PRIOR_STANCE_PUSH)}
 
 
 def action_targets(action, previous_target, bounds, nominal=NOMINAL, speed=POLICY_SPEED,
