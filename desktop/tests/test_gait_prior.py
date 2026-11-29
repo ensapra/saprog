@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from simulation.environment import WalkingEnv  # noqa: E402
 from simulation.policy import (  # noqa: E402
     GAIT_PRIOR_LIFT,
+    GAIT_PRIOR_STRIDE,
     PERIOD,
     action_targets,
     gait_prior,
@@ -26,12 +27,36 @@ class GaitPriorTests(unittest.TestCase):
 
     def test_diagonal_pairs_swing_in_antiphase(self):
         # sin(phase) > 0: front_right/back_left stand, back_right/front_left swing.
-        lifted = gait_prior(math.pi/2, (.1, 0., 0.)).reshape(4, 3)
+        # A pure sideways command lifts without any fore/aft stride.
+        lifted = gait_prior(math.pi/2, (0., .05, 0.)).reshape(4, 3)
         np.testing.assert_allclose(lifted[[1, 2]], [GAIT_PRIOR_LIFT]*2)
         np.testing.assert_array_equal(lifted[[0, 3]], np.zeros((2, 3)))
-        swapped = gait_prior(3*math.pi/2, (0., 0., .4)).reshape(4, 3)
+        swapped = gait_prior(3*math.pi/2, (0., .05, 0.)).reshape(4, 3)
         np.testing.assert_allclose(swapped[[0, 3]], [GAIT_PRIOR_LIFT]*2)
         np.testing.assert_array_equal(swapped[[1, 2]], np.zeros((2, 3)))
+
+    def test_stride_follows_commanded_direction_and_turn(self):
+        stride = np.asarray(GAIT_PRIOR_STRIDE)
+        # phase 0: front_right/back_left mid-stance with feet forward for +x.
+        forward = gait_prior(0., (.1, 0., 0.)).reshape(4, 3)
+        backward = gait_prior(0., (-.1, 0., 0.)).reshape(4, 3)
+        np.testing.assert_allclose(forward, -backward)
+        self.assertGreater(forward[0] @ stride, 0)  # FR foot ahead, pushes body forward
+        self.assertLess(forward[1] @ stride, 0)  # BR (other pair) foot behind
+        turn = gait_prior(0., (0., 0., .4)).reshape(4, 3)
+        # Counter-clockwise: right feet stride forward, left feet backward.
+        self.assertGreater(turn[0] @ stride, 0)
+        self.assertLess(turn[3] @ stride, 0)
+
+    def test_prior_moves_body_in_commanded_direction_without_policy(self):
+        env = WalkingEnv(randomize=False)
+        self.addCleanup(env.close)
+        for command in ((.1, 0., 0.), (-.1, 0., 0.)):
+            env.reset(options={"command": command})
+            for _ in range(round(6./PERIOD)):
+                _, _, terminated, _, info = env.step(np.zeros(12))
+                self.assertFalse(terminated)
+            self.assertGreater(info["net_progress"], 0., command)
 
     def test_prior_shifts_targets_before_slew_and_bounds(self):
         bounds = np.tile([-1., 1.], (12, 1))
@@ -80,6 +105,18 @@ class StandstillTrapTests(unittest.TestCase):
         self.assertLess(partial, full)
         # Delivering 30% of the command must already be clearly worth more.
         self.assertGreater(partial - idle, .5*env.max_steps)
+
+    def test_standstill_rewards_stillness_over_jitter(self):
+        env = WalkingEnv(randomize=False, episode_seconds=4.)
+        self.addCleanup(env.close)
+        rng = np.random.default_rng(0)
+
+        def episode(scale):
+            env.reset(options={"command": (0., 0., 0.)})
+            return sum(env.step(rng.normal(0., scale, 12))[1] for _ in range(env.max_steps))
+
+        still, jitter = episode(0.), episode(.3)
+        self.assertGreater(still - jitter, 1.*env.max_steps)
 
 
 if __name__ == "__main__":

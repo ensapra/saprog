@@ -21,6 +21,7 @@ from simulation.environment import (
 )
 from simulation.model import LEGS
 from simulation.policy import (
+    COMMAND_SCALE,
     FRAME_SIZE,
     PERIOD,
     ObservationHistory,
@@ -172,7 +173,8 @@ class RewardRegressionTests(unittest.TestCase):
         env.gait_phase = advance_gait_phase(0., env.command)
         obs = env._observe(np.full(12, .2))
         np.testing.assert_allclose(obs[-FRAME_SIZE+24:-FRAME_SIZE+36], .2)
-        np.testing.assert_allclose(obs[-FRAME_SIZE+36:-FRAME_SIZE+39], [.1, 0., 0.])
+        np.testing.assert_allclose(obs[-FRAME_SIZE+36:-FRAME_SIZE+39],
+                                   np.multiply([.1, 0., 0.], COMMAND_SCALE))
         np.testing.assert_allclose(obs[-2:], [np.sin(env.gait_phase), np.cos(env.gait_phase)])
 
 
@@ -349,7 +351,7 @@ class EvaluationRegressionTests(unittest.TestCase):
             document={"schema_version": 3, "signature": manager.engine.signature,
                       "training_commands": [[.1, 0., 0.]]},
             nominal=manager.engine.initial, bounds=manager.engine.bounds,
-            observation_size=188, bounded_command=np.asarray,
+            observation_size=188, bounded_command=np.asarray, gait_prior=True,
             predict=Mock(return_value=np.zeros(12)))
         sweep = PolicySweep(manager)
         self.addCleanup(sweep.stop)

@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from controller_input.policy_control import velocity_command
 from PySide6.QtCore import QSettings
 from simulation.model import SERVOS
-from simulation.policy import Policy
+from simulation.policy import COMMAND_SCALE, Policy
 from simulation.training import CURRICULUM_STAGES, CommandSampler
 from tabs.controller import ControllerTab
 from test_controller import FakeManager, FakeMonitor, dispose
@@ -173,7 +173,7 @@ class TrainingCoverageTests(unittest.TestCase):
             env.steps = 39
             with patch.object(env.command_sampler, "sample", return_value=(.02, -.01, .1)):
                 obs, *_ = env.step(np.zeros(12))
-            np.testing.assert_allclose(obs[-47+36:-47+39], [.02, -.01, .1])
+            np.testing.assert_allclose(obs[-47+36:-47+39], np.multiply([.02, -.01, .1], COMMAND_SCALE))
         finally:
             env.close()
 

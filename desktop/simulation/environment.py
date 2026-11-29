@@ -9,6 +9,8 @@ from .actuator import NO_LOAD_SPEED
 from .engine import Simulation
 from .model import LEGS, SERVOS
 from .policy import (
+    COMMAND_SCALE,
+    LEGACY_COMMAND_SCALE,
     OBSERVATION_SIZE,
     PERIOD,
     POLICY_SPEED,
@@ -43,7 +45,20 @@ PROGRESS_WEIGHT = 3.
 PROGRESS_CEILING = 1.5
 TRACKING_WEIGHT = 1.
 ALIVE_REWARD = .3
-STABILITY_WEIGHT = .5
+STABILITY_WEIGHT = 1.
+STABILITY_CAP = 1.5
+# Smoothness applies to every command; a still stand gets it three times over.
+ACTION_RATE_WEIGHT = .1
+ACTION_JERK_WEIGHT = .04
+JOINT_SPEED_WEIGHT = .02  # per (rad/s)^2, mean over joints
+BODY_RATE_WEIGHT = .1  # per (rad/s)^2 of roll + pitch rate
+STANDSTILL_SMOOTHNESS_FACTOR = 3.
+# Standstill rewards holding the nominal pose with motionless joints, so a
+# zero command is scored as "be still", not merely "do not translate".
+STILL_POSE_WEIGHT = 1.
+STILL_POSE_SCALE = .005  # rad^2: ~0.07 rad RMS pose error scores 1/e
+STILLNESS_WEIGHT = 1.
+STILLNESS_SCALE = .05  # (rad/s)^2: ~0.22 rad/s RMS joint speed scores 1/e
 WINDOW_SECONDS = 1.
 NEAR_FALL_WEIGHT = 2.
 HEIGHT_WEIGHT = .5
@@ -323,8 +338,12 @@ class WalkingEnv(gym.Env):
                  forward_speed=DEFAULT_TRAINING_SPEEDS[0],
                  side_speed=DEFAULT_TRAINING_SPEEDS[1],
                  turn_speed=DEFAULT_TRAINING_SPEEDS[2], curriculum=False, policy_version=3,
-                 gait_prior=True):
+                 gait_prior=True, command_scale=None):
         self.sim = Simulation(profile=profile)
+        # Legacy (pre-balance) policies always saw raw commands.
+        self.command_scale = tuple(
+            command_scale if command_scale is not None and policy_version >= 3
+            else COMMAND_SCALE if policy_version >= 3 else LEGACY_COMMAND_SCALE)
         # Only phased policies have the clock that drives the trot prior.
         self.gait_prior = bool(gait_prior) and policy_version >= 2
         self.sim.reset_grounded()
@@ -448,7 +467,8 @@ class WalkingEnv(gym.Env):
         rotation = self.sim.data.body("base").xmat.reshape(3, 3)
         command = self.direction_command.resolve(
             self.command, np.arctan2(rotation[1, 0], rotation[0, 0]))
-        frame = observation(q, previous_q, action, command, **kwargs)
+        frame = observation(q, previous_q, action, command,
+                            command_scale=self.command_scale, **kwargs)
         return self.history.append(frame) if self.policy_version >= 3 else frame
 
     def _observe(self, action):
@@ -542,13 +562,25 @@ class WalkingEnv(gym.Env):
         # while any progress earns clearly more. Tracking and gait shaping are
         # never gated on success, which would hide them until walking emerged.
         progress_term = weighted_progress(float(np.clip(raw_delivery, -1., PROGRESS_CEILING)))
-        task = (PROGRESS_WEIGHT*progress_term + TRACKING_WEIGHT*tracking
-                + GAIT_WEIGHT*gait_score) if moving else (1.5*tracking + .5*gait_score)
-        costs = (.02*float(np.mean(np.square(np.clip(action, -1, 1))))
-                 + .05*min(4., float(np.mean(np.square(action_change))))
-                 + .02*min(16., float(np.mean(np.square(action_jerk))))
+        joint_speed = float(np.mean(np.square(self.sim.velocities)))
+        body_rate = float(np.sum(np.square(self.sim.data.qvel[3:5])))
+        if moving:
+            task = (PROGRESS_WEIGHT*progress_term + TRACKING_WEIGHT*tracking
+                    + GAIT_WEIGHT*gait_score)
+        else:
+            pose_error = float(np.mean(np.square(self.sim.positions - self.sim.initial)))
+            task = (tracking + .5*gait_score
+                    + STILL_POSE_WEIGHT*float(np.exp(-pose_error/STILL_POSE_SCALE))
+                    + STILLNESS_WEIGHT*float(np.exp(-joint_speed/STILLNESS_SCALE)))
+        smoothness = (ACTION_RATE_WEIGHT*min(4., float(np.mean(np.square(action_change))))
+                      + ACTION_JERK_WEIGHT*min(16., float(np.mean(np.square(action_jerk))))
+                      + JOINT_SPEED_WEIGHT*min(10., joint_speed)
+                      + BODY_RATE_WEIGHT*min(4., body_rate))
+        if not moving:
+            smoothness *= STANDSTILL_SMOOTHNESS_FACTOR
+        costs = (.02*float(np.mean(np.square(np.clip(action, -1, 1)))) + smoothness
                  + min(.2, slip_penalty) + min(.2, stand_penalty)
-                 + min(1., STABILITY_WEIGHT*stability_penalty))
+                 + min(STABILITY_CAP, STABILITY_WEIGHT*stability_penalty))
         reward = float(np.clip(ALIVE_REWARD + task + .2*posture - costs,
                                REWARD_FLOOR, REWARD_CEILING))
         if fallen:
@@ -589,6 +621,7 @@ class WalkingEnv(gym.Env):
             "yaw_progress": float(np.sign(self.command[2])*yaw_speed*PERIOD),
             "progress_ratio": progress_ratio, "net_progress": self.progress_sum,
             "movement_deficit": deficit, "speed_error_ratio": speed_error,
+            "joint_speed_rms": float(np.sqrt(joint_speed)), "smoothness_cost": smoothness,
             "expected_total": self.expected_sum, "target_speed": target_speed,
             "body_speed": float(np.linalg.norm(velocity[:2])),
             "translation_velocity_error": float(np.linalg.norm(velocity[:2]-body_command[:2])),
@@ -644,10 +677,10 @@ class WalkingEnv(gym.Env):
         # Update the current frame, preserving the preceding history samples.
         if refresh_observation:
             if self.policy_version >= 3:
-                self.history.frames[-1][36:39] = command
+                self.history.frames[-1][36:39] = command*np.asarray(self.command_scale)
                 self.last_observation = np.concatenate(self.history.frames)
             else:
-                self.last_observation[36:39] = command
+                self.last_observation[36:39] = command*np.asarray(self.command_scale)
         return self.last_observation
 
     def get_curriculum_state(self):

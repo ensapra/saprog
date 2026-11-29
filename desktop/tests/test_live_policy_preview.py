@@ -41,7 +41,7 @@ class PreviewTests(unittest.TestCase):
     def test_direction_table_lives_in_walking_rl_tab_and_starts_disabled(self):
         tab = self.tab
         self.assertEqual(tab.tabs.tabText(1), "Walking / RL")
-        self.assertIs(tab.direction_table.parent().layout(), tab.learning_form)
+        self.assertEqual(tab.direction_table.parent().title(), "4 · Evaluate policy")
         headers = [tab.direction_table.horizontalHeaderItem(column).text()
                    for column in range(tab.direction_table.columnCount())]
         self.assertEqual(headers, [

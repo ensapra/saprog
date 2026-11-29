@@ -16,7 +16,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from PySide6.QtWidgets import QApplication
 from simulation.environment import DIAGONAL_PAIRS, WalkingEnv, gait_pattern_terms
 from simulation.model import LEGS
-from simulation.policy import PERIOD, DirectionCommand, advance_gait_phase, quaternion_heading
+from simulation.policy import (
+    COMMAND_SCALE,
+    PERIOD,
+    DirectionCommand,
+    advance_gait_phase,
+    quaternion_heading,
+)
 from simulation.policy_runner import PolicyRunner
 from simulation.runtime import SimulationManager
 from simulation.training_runtime import (
@@ -61,7 +67,8 @@ class DirectionTests(unittest.TestCase):
         env.sim.mj.mj_forward(env.sim.model, env.sim.data)
         obs = env._observation(env.sim.positions, env.sim.positions, np.zeros(12))
         expected = env.direction_command.resolve(env.command, math.pi/2)
-        np.testing.assert_allclose(obs[-47+36:-47+39], expected, atol=1e-6)
+        np.testing.assert_allclose(obs[-47+36:-47+39], expected*np.asarray(COMMAND_SCALE),
+                                   atol=1e-5)
         delta = np.array([*env.command_world, 0.])*PERIOD
         with patch.object(env.sim, "step", side_effect=lambda _: env.sim.data.body("base").xpos.__iadd__(delta)):
             info = env.step(np.zeros(12))[-1]
@@ -297,7 +304,7 @@ class TransitionTests(unittest.TestCase):
         self.assertEqual(env.sim.data.time, elapsed)
         self.assertEqual(env.gait_phase, phase)
         np.testing.assert_array_equal(changed[:-47], obs[:-47])
-        np.testing.assert_allclose(changed[-47+36:-47+39], [-.1, 0., 0.])
+        np.testing.assert_allclose(changed[-47+36:-47+39], np.multiply([-.1, 0., 0.], COMMAND_SCALE))
 
 
 if __name__ == "__main__":

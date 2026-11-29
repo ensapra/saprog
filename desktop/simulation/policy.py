@@ -25,10 +25,26 @@ GAIT_MAX_HZ = 1.4
 # offsets at full lift, measured from the model's kinematics: about 25 mm of
 # vertical foot travel with no fore/aft motion, identical for all four legs.
 GAIT_PRIOR_LIFT = (0., .14, .17)
-GAIT_PRIOR_VERSION = 1
+# Per-leg (x1, x2, x3) offsets per metre of fore/aft foot travel with no lift,
+# from the inverse of the same measured leg Jacobian. Positive moves the foot
+# toward the robot's front (+x, where the front legs are).
+GAIT_PRIOR_STRIDE = (0., -7.3, 3.65)
+# Foot travel either side of the hip; larger strides exceed the servo slew
+# limit when combined with the lift at the fastest cadence.
+GAIT_PRIOR_MAX_STRIDE = .025
+# Lateral distance from the body centre to the feet, used to turn by striding
+# the left and right sides at different speeds.
+GAIT_PRIOR_HALF_WIDTH = .108
+GAIT_PRIOR_VERSION = 2
 # Leg order follows SERVOS: front_right, back_right, front_left, back_left.
 # The front_right/back_left pair stands while sin(phase) >= 0.
 _GAIT_PRIOR_PAIR = np.array([1., -1., -1., 1.])
+_GAIT_PRIOR_SIDE = np.array([-1., -1., 1., 1.])  # body-frame y sign of each leg
+# Commands enter the network normalized to about ±1 at the default training
+# limits. Raw m/s (±0.1) is too small next to joint inputs for the policy to
+# tell forward from backward.
+COMMAND_SCALE = (10., 20., 2.5)
+LEGACY_COMMAND_SCALE = (1., 1., 1.)
 HISTORY_LENGTH = 4
 FRAME_SIZE = 47
 OBSERVATION_SIZE = HISTORY_LENGTH * FRAME_SIZE
@@ -124,11 +140,13 @@ def advance_gait_phase(phase, command, dt=PERIOD, *, legacy=False):
 
 
 def observation(positions, previous_positions, previous_action, command, dt=PERIOD,
-                phase=None, gravity=None, angular_velocity=None):
+                phase=None, gravity=None, angular_velocity=None,
+                command_scale=LEGACY_COMMAND_SCALE):
     q = np.asarray(positions, dtype=float)
     if not np.isfinite(dt) or dt <= 0:
         raise ValueError("Observation interval must be positive")
     velocity = np.clip((q-previous_positions)/dt/NO_LOAD_SPEED, -1, 1)
+    command = np.asarray(command, dtype=float)*np.asarray(command_scale, dtype=float)
     result = np.concatenate((q/np.pi, velocity, previous_action, command)).astype(np.float32)
     if result.shape != (39,) or not np.isfinite(result).all():
         raise ValueError("Policy requires twelve fresh joint positions and a finite velocity command")
@@ -156,11 +174,21 @@ def gait_prior(phase, command):
         return np.zeros(12)
     # Each pair swings during the half-cycle in which it is not expected to stand.
     lift = np.maximum(0., -_GAIT_PRIOR_PAIR*np.sin(phase))
-    return np.kron(lift, np.asarray(GAIT_PRIOR_LIFT))
+    # Stride in the commanded direction: feet travel forward while swinging and
+    # backward while standing, so the stance pushes the body the requested way.
+    # A positive (counter-clockwise) turn strides the right side faster.
+    frequency = gait_frequency(command)
+    leg_speed = command[0] - _GAIT_PRIOR_SIDE*GAIT_PRIOR_HALF_WIDTH*command[2]
+    stride = np.clip(leg_speed/(2*frequency), -GAIT_PRIOR_MAX_STRIDE, GAIT_PRIOR_MAX_STRIDE)
+    reach = stride*_GAIT_PRIOR_PAIR*np.cos(phase)
+    return (np.kron(lift, np.asarray(GAIT_PRIOR_LIFT))
+            + np.kron(reach, np.asarray(GAIT_PRIOR_STRIDE)))
 
 
 def gait_prior_contract():
-    return {"version": GAIT_PRIOR_VERSION, "lift": list(GAIT_PRIOR_LIFT)}
+    return {"version": GAIT_PRIOR_VERSION, "lift": list(GAIT_PRIOR_LIFT),
+            "stride": list(GAIT_PRIOR_STRIDE), "max_stride": GAIT_PRIOR_MAX_STRIDE,
+            "half_width": GAIT_PRIOR_HALF_WIDTH}
 
 
 def action_targets(action, previous_target, bounds, nominal=NOMINAL, speed=POLICY_SPEED,
@@ -190,8 +218,19 @@ class Policy:
             raise ValueError("Policy does not match this robot's geometry, calibration or control contract")
         # Schema 1 is the legacy 39-input policy; schema 2 adds sin/cos gait phase.
         self.observation_size = {1: 39, 2: 41, 3: OBSERVATION_SIZE}[version]
-        if version == 3 and doc.get("observation_contract") != observation_contract():
-            raise ValueError("Policy balance/history contract does not match this controller")
+        self.command_scale = LEGACY_COMMAND_SCALE
+        if version == 3:
+            contract = doc.get("observation_contract")
+            if not isinstance(contract, dict):
+                raise ValueError("Policy balance/history contract does not match this controller")
+            contract = dict(contract)
+            # Policies exported before command normalization saw raw m/s and rad/s.
+            scale = tuple(contract.pop("command_scale", LEGACY_COMMAND_SCALE))
+            expected = observation_contract()
+            expected.pop("command_scale")
+            if contract != expected or scale not in (COMMAND_SCALE, LEGACY_COMMAND_SCALE):
+                raise ValueError("Policy balance/history contract does not match this controller")
+            self.command_scale = scale
         self.nominal = np.asarray(doc["nominal"], dtype=float)
         self.bounds = np.asarray(doc["bounds"], dtype=float)
         if (self.nominal.shape != (12,) or self.bounds.shape != (12, 2)
@@ -201,7 +240,7 @@ class Policy:
             raise ValueError("Invalid policy nominal pose or bounds")
         prior = doc.get("gait_prior")
         if prior is not None and prior != gait_prior_contract():
-            raise ValueError("Policy gait prior does not match this controller")
+            raise ValueError("Policy was trained with an older gait prior; start a new run")
         self.gait_prior = prior is not None
         self.layers = []
         self.command_limits()
@@ -296,7 +335,8 @@ def observation_contract():
     return {"history_length": HISTORY_LENGTH, "frame_size": FRAME_SIZE,
             "imu_frame": "base_aligned", "angular_velocity_scale": 5.,
             "command_frame": "heading_corrected_straight_body_turn",
-            "cadence": [GAIT_BASE_HZ, GAIT_SPEED_GAIN, GAIT_YAW_GAIN, GAIT_MAX_HZ]}
+            "cadence": [GAIT_BASE_HZ, GAIT_SPEED_GAIN, GAIT_YAW_GAIN, GAIT_MAX_HZ],
+            "command_scale": list(COMMAND_SCALE)}
 
 
 def export_policy(agent, env, path):
@@ -306,7 +346,9 @@ def export_policy(agent, env, path):
               if isinstance(module, torch.nn.Linear)] + [agent.policy.action_net]
     document = {
         "schema_version": 3, "servos": list(SERVOS), "signature": configuration_signature(),
-        "observation_contract": observation_contract(),
+        "observation_contract": {
+            **observation_contract(),
+            "command_scale": list(getattr(env, "command_scale", COMMAND_SCALE))},
         "period": PERIOD, "action_scale": ACTION_SCALE, "speed": POLICY_SPEED,
         "nominal": env.sim.initial.tolist(), "bounds": env.sim.bounds.tolist(),
         "training_steps": int(agent.num_timesteps),

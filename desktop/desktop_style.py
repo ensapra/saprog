@@ -66,6 +66,13 @@ def apply_style(app):
         QPushButton:pressed {{ background: {ACCENT}; border-color: {ACCENT_LIGHT}; }}
         QPushButton:disabled {{ color: {DISABLED}; background: {BACKGROUND}; }}
         QPushButton#compactAction {{ padding: 2px 6px; font-size: 9pt; border-width: 1px; }}
+        QPushButton#primaryAction {{
+            background: {ACCENT}; color: {WHITE}; border-color: {ACCENT_HOVER}; font-weight: bold;
+        }}
+        QPushButton#primaryAction:hover {{ background: {ACCENT_HOVER}; border-color: {ACCENT_LIGHT}; }}
+        QPushButton#primaryAction:disabled {{
+            background: {BACKGROUND}; color: {DISABLED}; border-color: {BORDER}; font-weight: normal;
+        }}
         QLabel#compactStatus {{ color: {MUTED}; font-size: 9pt; }}
         QLineEdit, QTextEdit, QPlainTextEdit, QComboBox {{
             background: {PANEL}; color: {FOREGROUND}; border: 2px solid {BORDER};
@@ -74,6 +81,23 @@ def apply_style(app):
         QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus, QComboBox:focus {{
             border-color: {ACCENT_LIGHT};
         }}
+        QProgressBar {{
+            background: {PANEL}; color: {FOREGROUND}; border: 1px solid {BORDER};
+            border-radius: 0; text-align: center;
+        }}
+        QProgressBar::chunk {{ background: {ACCENT}; }}
+        QTableWidget {{
+            background: {PANEL}; alternate-background-color: {BACKGROUND};
+            gridline-color: {GRID}; border: 1px solid {BORDER};
+        }}
+        QTableWidget:disabled {{ color: {DISABLED}; }}
+        QHeaderView::section {{
+            background: {BUTTON}; color: {MUTED}; border: 0; border-right: 1px solid {BORDER};
+            border-bottom: 1px solid {BORDER}; padding: 4px 6px;
+        }}
+        QSplitter::handle {{ background: {BORDER}; }}
+        QSplitter::handle:hover {{ background: {FOCUS}; }}
+        QGroupBox::indicator {{ width: 13px; height: 13px; }}
         QToolTip {{ background: {BUTTON}; color: {FOREGROUND}; border: 1px solid {ACCENT_LIGHT}; }}
         QTabWidget::pane {{ border: 2px solid {BORDER}; top: -1px; }}
         QTabBar::tab {{

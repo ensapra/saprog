@@ -125,7 +125,8 @@ class LivePolicyEvaluation:
             raise ValueError("Policy has no saved evaluation commands")
         env = WalkingEnv(profile=profile, randomize=True,
                          policy_version=policy.document["schema_version"],
-                         gait_prior=policy.gait_prior)
+                         gait_prior=policy.gait_prior,
+                         command_scale=getattr(policy, "command_scale", None))
         return cls(policy, env, commands)
 
     @property

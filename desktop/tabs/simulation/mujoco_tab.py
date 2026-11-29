@@ -2,6 +2,7 @@
 
 import json
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -26,6 +28,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -47,6 +50,13 @@ from simulation.training import (
 )
 
 from tabs.controller.playback import ControllerPlayback
+
+# Motions, speed bands and forward maximum (m/s) for each one-click task.
+TRAINING_PRESETS = {
+    "Forward walking (start here)": (("forward_backward",), ("fast",), .1),
+    "All directions": (MOTION_GROUPS, SPEED_LEVELS, .1),
+}
+CUSTOM_PRESET = "Custom"
 
 
 class SimulationPreview(QLabel):
@@ -148,12 +158,12 @@ class MuJoCoTab(QWidget):
         self.training_progress.setTextVisible(True)
         self.training_progress.setToolTip("Completed training steps; this does not measure walking quality.")
         self.training_progress.hide()
+        # Pinned above the sub-tabs so a running job stays visible from any page.
         outer.addWidget(self.training_progress)
-        self.live_policy_preview = QCheckBox("Preview each saved policy in the simulator")
+        self.live_policy_preview = QCheckBox("Preview each saved checkpoint in the simulator")
         self.live_policy_preview.setToolTip(
             "Runs a separate MuJoCo evaluation of each exported checkpoint. "
             "It only reads policy files and never pauses or changes training.")
-        outer.addWidget(self.live_policy_preview)
         self.live_policy_score = QProgressBar()
         self.live_policy_score.setAccessibleName("Policy fall-free evaluation percentage")
         self.live_policy_score.setRange(0, 100)
@@ -162,7 +172,6 @@ class MuJoCoTab(QWidget):
         self.live_policy_score.setToolTip(
             "Percentage of evaluation episodes completed without a fall. "
             "This is a simulation metric, not a hardware safety guarantee.")
-        outer.addWidget(self.live_policy_score)
         self.live_progress_score = QProgressBar()
         self.live_progress_score.setAccessibleName("Policy directional progress percentage")
         self.live_progress_score.setRange(0, 100)
@@ -172,13 +181,14 @@ class MuJoCoTab(QWidget):
             "Net displacement along each commanded direction divided by the distance a "
             "perfect policy would cover. 100% means it kept traveling where requested, "
             "not merely matching speed in place.")
-        outer.addWidget(self.live_progress_score)
+        for bar in (self.live_policy_score, self.live_progress_score):
+            bar.setMinimumHeight(22)
         self.live_policy_status = QLabel("Live policy preview is off.")
+        self.live_policy_status.setObjectName("compactStatus")
         self.live_policy_status.setWordWrap(True)
         self.live_policy_status.setToolTip(
             "Tracking is instantaneous body velocity; progress is net travel in the "
             "commanded direction. Both are measured in simulation only.")
-        outer.addWidget(self.live_policy_status)
         self.live_policy_preview.toggled.connect(self.set_live_policy_preview)
         self.live_policy_poll_timer = QTimer(self)
         self.live_policy_poll_timer.setInterval(1000)
@@ -187,9 +197,13 @@ class MuJoCoTab(QWidget):
         self.live_policy_step_timer.setInterval(50)
         self.live_policy_step_timer.timeout.connect(self.step_live_policy)
         tabs = self.tabs = QTabWidget()
-        content = QHBoxLayout()
-        content.addWidget(tabs, 1)
-        preview = QVBoxLayout()
+        # Users can trade preview size for settings space; neither side collapses.
+        content = self.content_splitter = QSplitter(Qt.Orientation.Horizontal)
+        content.setChildrenCollapsible(False)
+        content.addWidget(tabs)
+        preview_panel = QWidget()
+        preview = QVBoxLayout(preview_panel)
+        preview.setContentsMargins(0, 0, 0, 0)
         self.render_enabled = QCheckBox("Render preview (up to 30 fps)")
         self.render_enabled.setChecked(True)
         preview.addWidget(self.render_enabled)
@@ -215,9 +229,11 @@ class MuJoCoTab(QWidget):
         self.zoom.valueChanged.connect(self.request_render)
         self.render_enabled.toggled.connect(self._render_toggled)
         preview.addLayout(self.camera_form)
-        content.addLayout(preview, 1)
+        content.addWidget(preview_panel)
+        content.setStretchFactor(0, 3)
+        content.setStretchFactor(1, 2)
         self._render_toggled(self.render_enabled.isChecked())
-        outer.addLayout(content, 1)
+        outer.addWidget(content, 1)
         motion = QWidget()
         motion_layout = QVBoxLayout(motion)
         self.animation_filter = QLineEdit()
@@ -279,15 +295,39 @@ class MuJoCoTab(QWidget):
         self.refresh_animations()
 
         learning = QWidget()
-        learning_form = self.learning_form = QFormLayout(learning)
-        self.bounds = self.path_field(learning_form, "Training bounds profile", BOUNDS, "JSON (*.json)")
-        self.policy_path = self.path_field(learning_form, "Policy export / playback", ROOT / "policies/walk-v3.json", "JSON (*.json)")
+        page = QVBoxLayout(learning)
+        page.setSpacing(10)
+
+        # 1 · Files: what is trained, and whether this is a new or continued run.
+        files_group = QGroupBox("1 · Policy files")
+        files_form = self.files_form = QFormLayout(files_group)
+        self.policy_path = self.path_field(files_form, "Policy file", ROOT / "policies/walk-v3.json",
+                                           "JSON (*.json)", new_run=True)
         self.policy_path.setToolTip(
-            "One shared, command-conditioned exported policy is trained across the selected "
-            "motions, speed bands, standstill and command transitions. Training uses the selected "
-            "bounds, bundled URDF and nominal pose in a separate free-body environment. Exports "
-            "can be assigned to continuous or directional Controller bindings; completing "
-            "training does not certify a stable gait.")
+            "Exported policy used for training output, preview and playback. One shared, "
+            "command-conditioned policy is trained across the selected motions, speed bands, "
+            "standstill and command transitions; completing training does not certify a "
+            "stable gait.")
+        self.bounds = self.path_field(files_form, "Bounds profile", BOUNDS, "JSON (*.json)")
+        self.run_state = QLabel("")
+        self.run_state.setObjectName("compactStatus")
+        self.run_state.setWordWrap(True)
+        self.run_state.setAccessibleName("Training run state")
+        files_form.addRow(self.run_state)
+        page.addWidget(files_group)
+
+        # 2 · Task: what the policy is asked to learn.
+        task_group = QGroupBox("2 · Training task")
+        task_layout = QVBoxLayout(task_group)
+        preset_row = QHBoxLayout()
+        preset_row.addWidget(QLabel("Preset"))
+        self.training_preset = QComboBox()
+        self.training_preset.addItems(list(TRAINING_PRESETS) + [CUSTOM_PRESET])
+        self.training_preset.setToolTip(
+            "Learn forward walking first, then continue the same run with all directions.")
+        self.training_preset.setAccessibleName("Training preset")
+        preset_row.addWidget(self.training_preset, 1)
+        task_layout.addLayout(preset_row)
         motion_options = QGroupBox("Motion families")
         motion_layout = QHBoxLayout(motion_options)
         motion_labels = {
@@ -301,75 +341,113 @@ class MuJoCoTab(QWidget):
             checkbox.setChecked(True)
             self.training_motions[motion] = checkbox
             motion_layout.addWidget(checkbox)
-        learning_form.addRow(motion_options)
-        speed_options = QGroupBox("Training speed bands")
+        task_layout.addWidget(motion_options)
+        speed_options = QGroupBox("Speed bands")
         speed_options.setToolTip(
-            "One exported policy is trained across the selected motions. Each speed field's "
-            "absolute value is that axis's maximum; both directions and all selected bands are "
-            "sampled, including diagonals and simultaneous turning. Run policy in simulation "
-            "uses the three fields as one signed command; zero the unused axes for a one-axis test.")
+            "Each maximum-speed field's absolute value is that axis's limit; both directions "
+            "and all selected bands are sampled, including diagonals and simultaneous turning.")
         speed_layout = QHBoxLayout(speed_options)
-        speed_labels = {"slow": "Slow (0–1/3)", "medium": "Medium (1/3–2/3)", "fast": "Fast (2/3–full)"}
+        speed_labels = {"slow": "Slow (0–⅓)", "medium": "Medium (⅓–⅔)", "fast": "Fast (⅔–max)"}
         self.training_speed_levels = {}
         for speed in SPEED_LEVELS:
             checkbox = QCheckBox(speed_labels[speed])
             checkbox.setChecked(True)
             self.training_speed_levels[speed] = checkbox
             speed_layout.addWidget(checkbox)
-        learning_form.addRow(speed_options)
+        task_layout.addWidget(speed_options)
         self.training_speed_group = speed_options
-        self.continuous_training = QCheckBox("Continuous training (until stopped)")
-        self.continuous_training.setChecked(True)
-        learning_form.addRow(self.continuous_training)
-        self.training_workers = QSpinBox()
-        self.training_workers.setRange(0, max(1, available_cpus() - 1))
-        self.training_workers.setSpecialValueText(f"Automatic ({worker_count()})")
-        learning_form.addRow("CPU rollout workers", self.training_workers)
-        self.training_device = QComboBox()
-        self.training_device.addItems(["auto", "cpu", "cuda"])
-        self.training_device.setToolTip(
-            "Auto probes CUDA and reports CPU fallback. CPU can be faster for this small network.")
-        learning_form.addRow("Policy device", self.training_device)
-        self.training_steps = QSpinBox()
-        self.training_steps.setRange(512, 100_000_000)
-        self.training_steps.setValue(1_000_000)
-        self.training_steps.setToolTip(
-            "When continuing a run, this is the number of additional steps to train.")
-        learning_form.addRow("PPO steps this run", self.training_steps)
-        self.training_details = QLabel("")
-        self.training_details.setToolTip(
-            "Live device, workers, throughput, best selection score and evaluation return.")
-        self.training_details.setWordWrap(True)
-        learning_form.addRow(self.training_details)
+        learning_form = self.learning_form = QFormLayout()
+        learning_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.FieldsStayAtSizeHint)
         self.command = []
-        self.command_by_motion = {}
-        for label, low, high, value in (("Forward / backward speed (m/s)", -.1, .2, .1),
-                                        ("Side-to-side speed (m/s)", -.05, .05, .05),
-                                        ("Turn speed (rad/s)", -.4, .4, .4)):
+        for label, low, high, value, suffix in (("Max forward / back", -.1, .2, .1, " m/s"),
+                                                ("Max side to side", -.05, .05, .05, " m/s"),
+                                                ("Max turn", -.4, .4, .4, " rad/s")):
             field = QDoubleSpinBox()
             field.setRange(low, high)
             field.setValue(value)
             field.setSingleStep(.01)
+            field.setSuffix(suffix)
+            field.setMinimumWidth(130)
+            field.setAccessibleName(label)
             field.setToolTip(
-                "Training uses the absolute value as the maximum speed and samples both "
-                "directions throughout the selected speed bands. Policy simulation uses the signed value.")
+                "Training uses the absolute value as the maximum speed. "
+                "Run policy in simulation uses the signed value as its command.")
             self.command.append(field)
             learning_form.addRow(label, field)
         self.command_by_motion = dict(zip(MOTION_GROUPS, self.command))
-        for checkbox in self.training_motions.values():
-            checkbox.toggled.connect(self._update_training_visibility)
-        self.continuous_training.toggled.connect(self._update_training_visibility)
-        self._update_training_visibility()
+        task_layout.addLayout(learning_form)
+        self.gait_prior = QCheckBox("Trot gait prior (recommended)")
+        self.gait_prior.setChecked(True)
+        self.gait_prior.setToolTip(
+            "Adds an open-loop diagonal trot to the joint targets so the policy learns "
+            "corrections instead of discovering foot lift from scratch. Policies keep "
+            "whatever setting they were trained with.")
+        task_layout.addWidget(self.gait_prior)
+        page.addWidget(task_group)
+
+        # 3 · Run: how long, where, and start/stop.
+        run_group = QGroupBox("3 · Run training")
+        run_layout = QVBoxLayout(run_group)
         self.resume_training = QCheckBox("Continue previous training")
         self.resume_training.setChecked(True)
         self.resume_training.setToolTip(
-            "Use the saved PPO checkpoint beside the policy export, if available. "
-            "For older JSON-only policies, start from the actor weights with a fresh optimizer.")
-        learning_form.addRow(self.resume_training)
+            "Use the saved PPO checkpoint beside the policy file when one exists; "
+            "otherwise a new run starts. For older JSON-only policies, start from the "
+            "actor weights with a fresh optimizer.")
+        run_layout.addWidget(self.resume_training)
+        self.continuous_training = QCheckBox("Continuous (train until stopped)")
+        self.continuous_training.setChecked(True)
+        run_layout.addWidget(self.continuous_training)
+        run_form = self.run_form = QFormLayout()
+        run_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.FieldsStayAtSizeHint)
+        self.training_steps = QSpinBox()
+        self.training_steps.setRange(512, 100_000_000)
+        self.training_steps.setValue(3_000_000)
+        self.training_steps.setSingleStep(100_000)
+        self.training_steps.setGroupSeparatorShown(True)
+        self.training_steps.setMinimumWidth(130)
+        self.training_steps.setToolTip(
+            "When continuing a run, this is the number of additional steps to train.")
+        run_form.addRow("Steps this run", self.training_steps)
+        resources = QHBoxLayout()
+        self.training_workers = QSpinBox()
+        self.training_workers.setRange(0, max(1, available_cpus() - 1))
+        self.training_workers.setSpecialValueText(f"Automatic ({worker_count()})")
+        self.training_workers.setMinimumWidth(130)
+        self.training_workers.setAccessibleName("CPU rollout workers")
+        resources.addWidget(self.training_workers)
+        resources.addWidget(QLabel("Device"))
+        self.training_device = QComboBox()
+        self.training_device.addItems(["auto", "cpu", "cuda"])
+        self.training_device.setAccessibleName("Policy device")
+        self.training_device.setToolTip(
+            "Auto probes CUDA and reports CPU fallback. CPU is usually faster for this small network.")
+        resources.addWidget(self.training_device)
+        resources.addStretch(1)
+        run_form.addRow("CPU workers", resources)
+        run_layout.addLayout(run_form)
         training_row = QHBoxLayout()
-        self.button(training_row, "Train PPO", self.train)
-        self.button(training_row, "Stop training + export", self.stop_training)
-        learning_form.addRow(training_row)
+        self.train_button = self.button(training_row, "Train PPO", self.train)
+        self.train_button.setObjectName("primaryAction")
+        self.stop_training_button = self.button(training_row, "Stop + export", self.stop_training)
+        run_layout.addLayout(training_row)
+        self.training_details = QLabel("Not training.")
+        self.training_details.setObjectName("compactStatus")
+        self.training_details.setToolTip(
+            "Live device, workers, throughput, best selection score and evaluation return.")
+        self.training_details.setWordWrap(True)
+        run_layout.addWidget(self.training_details)
+        page.addWidget(run_group)
+
+        # 4 · Evaluate: watch checkpoints, compare directions, drive the policy.
+        evaluate_group = QGroupBox("4 · Evaluate policy")
+        evaluate_layout = QVBoxLayout(evaluate_group)
+        evaluate_layout.addWidget(self.live_policy_preview)
+        scores = QHBoxLayout()
+        scores.addWidget(self.live_policy_score)
+        scores.addWidget(self.live_progress_score)
+        evaluate_layout.addLayout(scores)
+        evaluate_layout.addWidget(self.live_policy_status)
         self.direction_table = QTableWidget(0, 11)
         self.direction_table.setHorizontalHeaderLabels([
             "Command (vx, vy, yaw)", "Track %", "Progress %", "Net / drift m",
@@ -380,22 +458,59 @@ class MuJoCoTab(QWidget):
             "Progress % is net travel along the commanded direction versus expected "
             "distance; Net / drift m is signed progress for moving commands and total "
             "drift for standstill. Gait % is diagonal support coherence, Slip m/s is "
-            "grounded-foot sliding, Cadence Hz is the commanded gait frequency and "
-            "Body osc combines vertical and roll/pitch oscillation. Enabled while "
-            "training runs.")
-        self.direction_table.horizontalHeader().setStretchLastSection(True)
-        self.direction_table.setMaximumHeight(150)
+            "grounded-foot sliding, Cadence Hz is the measured gait frequency and "
+            "Body osc combines vertical and roll/pitch oscillation.")
+        header = self.direction_table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setStretchLastSection(True)
+        self.direction_table.verticalHeader().hide()
+        self.direction_table.setAlternatingRowColors(True)
+        self.direction_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.direction_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.direction_table.setMinimumHeight(180)
+        self.direction_table.setMaximumHeight(320)
         self.direction_table.setEnabled(False)
-        learning_form.addRow(self.direction_table)
-        training_row = QHBoxLayout()
-        self.button(training_row, "Run policy in simulation", self.run_policy)
-        self.button(training_row, "Test all directions", self.run_all_directions)
-        self.button(training_row, "Stop policy", self.stop_policy)
-        learning_form.addRow(training_row)
+        evaluate_layout.addWidget(self.direction_table)
+        policy_row = QHBoxLayout()
+        self.button(policy_row, "Run policy in simulation", self.run_policy)
+        self.button(policy_row, "Test all directions", self.run_all_directions)
+        self.button(policy_row, "Stop policy", self.stop_policy)
+        evaluate_layout.addLayout(policy_row)
+        hint = QLabel("Run policy uses the signed maximum speeds from section 2 as its command; "
+                      "zero the unused axes for a one-axis test.")
+        hint.setObjectName("compactStatus")
+        hint.setWordWrap(True)
+        evaluate_layout.addWidget(hint)
+        page.addWidget(evaluate_group)
+
+        self.log_group = QGroupBox("Training log")
+        self.log_group.setCheckable(True)
+        self.log_group.setChecked(True)
+        self.log_group.setToolTip("Untick to collapse the log.")
+        log_layout = QVBoxLayout(self.log_group)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(150)
-        learning_form.addRow(self.log)
+        self.log.setMinimumHeight(120)
+        log_layout.addWidget(self.log)
+        self.log_group.toggled.connect(self.log.setVisible)
+        page.addWidget(self.log_group)
+        page.addStretch(1)
+
+        for checkbox in (*self.training_motions.values(), *self.training_speed_levels.values()):
+            checkbox.toggled.connect(self._update_training_visibility)
+            checkbox.toggled.connect(self._mark_custom_preset)
+        self.command[0].valueChanged.connect(self._mark_custom_preset)
+        self.continuous_training.toggled.connect(self._update_training_visibility)
+        self.training_preset.currentTextChanged.connect(self.apply_training_preset)
+        self.policy_path.textChanged.connect(self.update_run_state)
+        self.resume_training.toggled.connect(self.update_run_state)
+        self.gait_prior.toggled.connect(self.update_run_state)
+        self._applying_preset = False
+        self._mark_custom_preset()
+        self._update_training_visibility()
+        self.update_run_state()
+        self.update_direction_table_state()
         tabs.addTab(learning, "Walking / RL")
         for index in range(tabs.count()):
             page, label = tabs.widget(index), tabs.tabText(index)
@@ -418,11 +533,11 @@ class MuJoCoTab(QWidget):
         self.policy.status_changed.connect(self.status.setText)
         QApplication.instance().aboutToQuit.connect(self.shutdown)
 
-    def path_field(self, form, label, value, pattern):
+    def path_field(self, form, label, value, pattern, *, new_run=False):
         row = QHBoxLayout()
         field = QLineEdit(str(value))
         field.setAccessibleName(label)
-        row.addWidget(field)
+        row.addWidget(field, 1)
 
         def browse():
             path, _ = QFileDialog.getOpenFileName(self, label, field.text() or str(ROOT), pattern)
@@ -430,8 +545,80 @@ class MuJoCoTab(QWidget):
                 field.setText(path)
 
         self.button(row, "Browse…", browse)
+        if new_run:
+            button = self.button(row, "New run", self.new_training_run)
+            button.setToolTip("Point the policy file at a fresh, timestamped folder and "
+                              "start a new run instead of continuing the current one.")
         form.addRow(label, row)
         return field
+
+    def new_training_run(self):
+        if self.training is not None:
+            raise ValueError("Stop the current training before starting a new run")
+        folder = ROOT / "policies" / time.strftime("run-%Y%m%d-%H%M%S")
+        self.policy_path.setText(str(folder / "walk.json"))
+        self.resume_training.setChecked(False)
+        self.status.setText(f"New run: training will export to {folder.name}/walk.json")
+
+    def apply_training_preset(self, name):
+        preset = TRAINING_PRESETS.get(name)
+        if preset is None:
+            return
+        motions, speeds, forward = preset
+        self._applying_preset = True
+        try:
+            for motion, checkbox in self.training_motions.items():
+                checkbox.setChecked(motion in motions)
+            for speed, checkbox in self.training_speed_levels.items():
+                checkbox.setChecked(speed in speeds)
+            self.command[0].setValue(forward)
+        finally:
+            self._applying_preset = False
+        self._update_training_visibility()
+
+    def _mark_custom_preset(self, *_args):
+        if self._applying_preset:
+            return
+        motions = tuple(m for m, box in self.training_motions.items() if box.isChecked())
+        speeds = tuple(s for s, box in self.training_speed_levels.items() if box.isChecked())
+        match = next((name for name, (m, s, forward) in TRAINING_PRESETS.items()
+                      if tuple(m) == motions and tuple(s) == speeds
+                      and abs(self.command[0].value() - forward) < 1e-9), CUSTOM_PRESET)
+        self.training_preset.blockSignals(True)
+        self.training_preset.setCurrentText(match)
+        self.training_preset.blockSignals(False)
+
+    def existing_run(self):
+        """Return (checkpoint exists, policy document or None) for the policy file."""
+        path = Path(self.policy_path.text()).expanduser()
+        checkpoint = training_checkpoint_path(path).is_file()
+        document = None
+        try:
+            if path.is_file() and path.stat().st_size <= 2_000_000:
+                document = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            document = None
+        return checkpoint, document if isinstance(document, dict) else None
+
+    def update_run_state(self, *_args):
+        checkpoint, document = self.existing_run()
+        if not checkpoint and document is None:
+            self.run_state.setText("● New run: nothing saved at this path yet.")
+            return
+        steps = document.get("training_steps") if document else None
+        steps_text = f"{steps:,} steps" if isinstance(steps, int) else "unknown steps"
+        prior = bool(document and document.get("gait_prior"))
+        saved = "PPO checkpoint" if checkpoint else "policy JSON only"
+        text = (f"● Existing run: {saved}, {steps_text}, "
+                f"{'trot prior' if prior else 'no trot prior'}.")
+        if not self.resume_training.isChecked():
+            text += " Training will refuse to overwrite it; press New run or choose another file."
+        elif document is not None and prior != self.gait_prior.isChecked():
+            text += (" ⚠ The gait prior setting differs from this run; "
+                     "press New run to train with the current setting.")
+        else:
+            text += " Training continues it."
+        self.run_state.setText(text)
 
     def button(self, row, label, action):
         button = QPushButton(label)
@@ -508,16 +695,14 @@ class MuJoCoTab(QWidget):
 
     def _update_training_visibility(self, *_args):
         continuous = self.continuous_training.isChecked()
-        self.learning_form.setRowVisible(self.training_steps, not continuous)
+        self.run_form.setRowVisible(self.training_steps, not continuous)
         self.training_steps.setEnabled(not continuous)
         for motion, checkbox in self.training_motions.items():
             self.learning_form.setRowVisible(
                 self.command_by_motion[motion], checkbox.isChecked(),
             )
-        self.learning_form.setRowVisible(
-            self.training_speed_group,
-            any(checkbox.isChecked() for checkbox in self.training_motions.values()),
-        )
+        self.training_speed_group.setVisible(
+            any(checkbox.isChecked() for checkbox in self.training_motions.values()))
 
     def filter_animations(self, text):
         for widget in self.animation_lists.values():
@@ -563,7 +748,10 @@ class MuJoCoTab(QWidget):
         self.sweep.stop()
 
     def update_direction_table_state(self):
-        self.direction_table.setEnabled(self.training is not None)
+        running = self.training is not None
+        self.direction_table.setEnabled(running)
+        self.train_button.setEnabled(not running)
+        self.stop_training_button.setEnabled(running)
 
     def show_direction_rows(self, rows):
         table = self.direction_table
@@ -805,8 +993,11 @@ class MuJoCoTab(QWidget):
         bounds_profile(self.bounds.text())
         output = Path(self.policy_path.text()).resolve()
         checkpoint = training_checkpoint_path(output)
-        if self.resume_training.isChecked() and not checkpoint.is_file() and not output.is_file():
-            raise ValueError("No previous PPO checkpoint or policy JSON exists at the selected output path")
+        # Continuing is only possible when something was saved; otherwise start fresh.
+        resume = self.resume_training.isChecked() and (checkpoint.is_file() or output.is_file())
+        if not resume and (checkpoint.is_file() or output.is_file()):
+            raise ValueError("A run already exists at this policy file; tick Continue previous "
+                             "training or press New run")
         output.parent.mkdir(parents=True, exist_ok=True)
         self.stop_file = output.parent / f".stop-{uuid.uuid4().hex}"
         self.training_buffer = b""
@@ -843,11 +1034,13 @@ class MuJoCoTab(QWidget):
         ]
         if not self.continuous_training.isChecked():
             arguments.extend(["--steps", str(self.training_steps.value())])
-        if self.resume_training.isChecked():
+        if resume:
             arguments.append("--resume")
+        if not self.gait_prior.isChecked():
+            arguments.append("--no-gait-prior")
         process.start(sys.executable, arguments)
         self.status.setText(
-            "Resuming simulation training; selecting resources…" if self.resume_training.isChecked()
+            "Resuming simulation training; selecting resources…" if resume
             else "Starting simulation training; selecting resources…"
         )
 
@@ -893,13 +1086,16 @@ class MuJoCoTab(QWidget):
                 phase = {"exporting": "Exporting policy", "evaluating": "Evaluating"}.get(
                     record.get("phase"), "Training")
                 if "device" in record:
+                    elapsed = int(record.get("elapsed_seconds", 0))
+                    best_return = record.get("best_return")
+                    best_text = "—" if best_return is None else f"{best_return:.1f}"
                     self.training_details.setText(
                         f"{record['device']} · {record['workers']} CPU workers · "
-                        f"{record.get('steps_per_second', 0):,.1f} steps/s · "
-                        f"{record.get('elapsed_seconds', 0):,.0f}s elapsed · "
-                        f"{record.get('lifetime_steps', completed):,} lifetime steps · "
+                        f"{record.get('steps_per_second', 0):,.0f} steps/s · "
+                        f"{elapsed // 3600}:{elapsed // 60 % 60:02d}:{elapsed % 60:02d} elapsed · "
+                        f"{record.get('lifetime_steps', completed):,} lifetime steps\n"
                         f"Best selection: {record.get('best_selection')} · "
-                        f"Best return: {record.get('best_return')} · "
+                        f"Best return: {best_text} · "
                         f"Curriculum: {', '.join(record.get('curriculum', [])) or 'initializing'}")
                 if self.stop_file is not None and self.stop_file.exists():
                     phase = "Stopping / exporting"
@@ -928,6 +1124,7 @@ class MuJoCoTab(QWidget):
         self.training = None
         self.stop_file.unlink(missing_ok=True)
         self.update_direction_table_state()
+        self.update_run_state()
         self.status.setText("Training exported; test the policy in simulation" if code == 0
                             else f"Training exited with code {code}; see log")
 

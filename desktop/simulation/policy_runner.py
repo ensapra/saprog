@@ -9,6 +9,7 @@ from servo_limits import get_servo_limits
 
 from .model import SERVOS
 from .policy import (
+    COMMAND_SCALE,
     PERIOD,
     POLICY_SPEED,
     DirectionCommand,
@@ -221,7 +222,9 @@ class PolicyRunner(QObject):
             phased = getattr(self.policy, "observation_size", 39) >= 41
             if phased:
                 kwargs = ({"gravity": self.imu[IMU_ORIENTATION.topic][0],
-                           "angular_velocity": self.imu[IMU_RAW.topic][0]} if balance else {})
+                           "angular_velocity": self.imu[IMU_RAW.topic][0],
+                           "command_scale": getattr(self.policy, "command_scale", COMMAND_SCALE)}
+                          if balance else {})
                 command = (self.direction_command.resolve(self.command, self.heading)
                            if balance else self.command)
                 obs = observation(q, self.previous_q, self.previous_action, command,
