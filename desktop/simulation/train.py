@@ -27,7 +27,7 @@ HIDDEN_LAYERS = [128, 128]
 # and shook it ~0.3 m across the floor even at 0.1; the policy learned to vibrate
 # to survive it and the stand curriculum never opened. With gSDE this initial
 # log std gives ~0.05 action noise (~0.018 rad per joint), measured at reset.
-# The stiff knee (knee_solref 0.005) passes servo jitter straight to the body:
+# The stiff knee (knee_solref 0.0065) passes servo jitter straight to the body:
 # smooth noise of 0.05-0.07 kept a randomized stand upright 24/24, 0.10 only
 # 16/24. The noise scale is learned, so PPO can widen it where that pays.
 LOG_STD_INIT = -4.4
@@ -99,6 +99,11 @@ def argument_parser():
                         help="learn joint targets without the open-loop trot prior")
     parser.add_argument("--resume", action="store_true",
                         help="restore latest PPO checkpoint; if absent, warm-start JSON actor only")
+    parser.add_argument("--init-from", type=Path,
+                        help="start a new output run from this policy JSON, including one "
+                             "trained with an older trot prior: its PPO checkpoint (actor, "
+                             "critic, noise, optimizer, curriculum) when present, otherwise "
+                             "the actor alone; evaluation history starts fresh")
     return parser
 
 
@@ -130,6 +135,11 @@ def main(argv=None):
     checkpoint = training_checkpoint_path(args.output)
     if not args.resume and (checkpoint.exists() or args.output.exists()):
         parser.error("output already exists; choose a new output path or resume a compatible run")
+    if args.init_from is not None:
+        if args.resume:
+            parser.error("--init-from starts a new run; it cannot be combined with --resume")
+        if not args.init_from.is_file():
+            parser.error(f"no policy JSON found at {args.init_from}")
     if args.resume and not checkpoint.is_file() and not args.output.is_file():
         parser.error(f"no PPO checkpoint or policy JSON found for {args.output}")
     limit_cpu_threads()
@@ -149,6 +159,17 @@ def main(argv=None):
         if args.resume and args.output.is_file() and Policy(args.output).document["schema_version"] < 3:
             parser.error("legacy policy lacks balance/history inputs; choose a new output path "
                          "and start without --resume")
+        source = None
+        if args.init_from is not None:
+            try:
+                source = Policy(args.init_from, any_gait_prior=True)
+            except ValueError as error:
+                parser.error(f"cannot warm-start from {args.init_from}: {error}")
+            if source.document["schema_version"] < 3:
+                parser.error("legacy policy lacks balance/history inputs; it cannot seed a new run")
+            if source.gait_prior == args.no_gait_prior:
+                parser.error("the warm-start policy and this run must both use the trot prior "
+                             "or both learn without it")
         # This small MLP trains faster on CPU than with GPU transfer overhead.
         print(f"Device=cpu; workers={workers}; CPU simulation.", flush=True)
         options = dict(profile=bounds_profile(args.bounds) if args.bounds else None,
@@ -164,20 +185,38 @@ def main(argv=None):
             env = (DummyVecEnv([factory]) if workers == 1 else
                    RolloutEnvs([factory] * workers, timeout=args.worker_timeout))
             env.seed(args.seed)
-            if args.resume and checkpoint.is_file():
-                agent = PPO.load(checkpoint, env=env, device="cpu")
+            # A warm start keeps the source run's critic with its actor when its PPO
+            # checkpoint is available: a 400k-step check that copied only the actor
+            # (random critic, so meaningless advantages) fell from 98% to 25%
+            # fall-free within 200k steps and never left the stand stage.
+            source_checkpoint = (training_checkpoint_path(args.init_from)
+                                 if source is not None else None)
+            if source_checkpoint is not None and not source_checkpoint.is_file():
+                source_checkpoint = None
+            loaded = (checkpoint if args.resume and checkpoint.is_file()
+                      else source_checkpoint)
+            if loaded is not None:
+                agent = PPO.load(loaded, env=env, device="cpu")
                 states = getattr(agent, "saprog_curriculum", None)
                 if states:
                     for index in range(workers):
                         env.env_method("restore_curriculum_state", states[index % len(states)],
                                        indices=index)
-                print(f"Resuming latest PPO checkpoint {checkpoint}; actor/critic and optimizer "
-                      "restored; simulation episodes restart.", flush=True)
+                if loaded == checkpoint:
+                    print(f"Resuming latest PPO checkpoint {checkpoint}; actor/critic and "
+                          "optimizer restored; simulation episodes restart.", flush=True)
+                else:
+                    # The new output gets its own run id and evaluation history.
+                    agent.saprog_training_state = None
+                    print(f"Warm-starting a new run from the PPO checkpoint {loaded}; actor, "
+                          "critic, exploration noise, optimizer and curriculum stage are "
+                          "copied, evaluations start fresh", flush=True)
             else:
                 hidden = HIDDEN_LAYERS
-                if args.resume:
+                if args.resume or source is not None:
                     # A warm start must reuse the saved actor's layer widths.
-                    hidden = [len(bias) for _, bias in Policy(args.output).layers[:2]]
+                    hidden = [len(bias) for _, bias in
+                              (source or Policy(args.output)).layers[:2]]
                 agent = PPO("MlpPolicy", env, seed=args.seed, device="cpu", n_steps=ROLLOUT_STEPS,
                             batch_size=128, ent_coef=ENTROPY_COEFFICIENT, verbose=0,
                             use_sde=USE_SDE, sde_sample_freq=SDE_SAMPLE_FREQ, target_kl=TARGET_KL,
@@ -187,6 +226,11 @@ def main(argv=None):
                     agent.num_timesteps = initialize_actor_from_policy(agent, Policy(args.output), torch)
                     print(f"Warm-starting actor from {args.output}; critic and optimizer are new",
                           flush=True)
+                elif source is not None:
+                    agent.num_timesteps = initialize_actor_from_policy(agent, source, torch)
+                    print(f"Warm-starting a new run from the actor in {args.init_from} (no PPO "
+                          "checkpoint beside it); critic, optimizer, curriculum and evaluations "
+                          "start fresh, so expect an early dip", flush=True)
             session = TrainingSession(
                 agent, evaluation_env, args.output,
                 evaluation_contract(evaluation_env, args.eval_seed, args.eval_episodes),

@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
 )
 from simulation.live_policy import LivePolicyEvaluation
 from simulation.model import BOUNDS, ROOT, bounds_profile
+from simulation.policy import gait_prior_contract
 from simulation.policy_runner import PolicyRunner
 from simulation.policy_sweep import PolicySweep
 from simulation.resources import available_cpus, worker_count
@@ -416,6 +417,15 @@ class MuJoCoTab(QWidget):
             "otherwise a new run starts. For older JSON-only policies, start from the "
             "actor weights with a fresh optimizer.")
         run_layout.addWidget(self.resume_training)
+        self.warm_start = QCheckBox("New run starts from the previous run's policy")
+        self.warm_start.setChecked(True)
+        self.warm_start.setToolTip(
+            "When New run replaces an existing policy file, copy that policy's network into "
+            "the new run instead of starting from random weights. Works across trot-prior "
+            "versions; the previous run's PPO checkpoint (critic, noise, optimizer, "
+            "curriculum stage) comes along, and evaluations start fresh.")
+        self.warm_start_source = None
+        run_layout.addWidget(self.warm_start)
         self.continuous_training = QCheckBox("Continuous (train until stopped)")
         self.continuous_training.setChecked(True)
         run_layout.addWidget(self.continuous_training)
@@ -525,6 +535,7 @@ class MuJoCoTab(QWidget):
         self.training_preset.currentTextChanged.connect(self.apply_training_preset)
         self.policy_path.textChanged.connect(self.update_run_state)
         self.resume_training.toggled.connect(self.update_run_state)
+        self.warm_start.toggled.connect(self.update_run_state)
         self.gait_prior.toggled.connect(self.update_run_state)
         self._applying_preset = False
         self._mark_custom_preset()
@@ -576,10 +587,23 @@ class MuJoCoTab(QWidget):
     def new_training_run(self):
         if self.training is not None:
             raise ValueError("Stop the current training before starting a new run")
+        previous = Path(self.policy_path.text()).resolve()
+        self.warm_start_source = previous if previous.is_file() else None
         folder = ROOT / "policies" / time.strftime("run-%Y%m%d-%H%M%S")
         self.policy_path.setText(str(folder / "walk.json"))
         self.resume_training.setChecked(False)
-        self.status.setText(f"New run: training will export to {folder.name}/walk.json")
+        source = self.warm_start_path()
+        self.status.setText(f"New run: training will export to {folder.name}/walk.json"
+                            + (f", starting from {source.parent.name}/{source.name}"
+                               if source else ""))
+
+    def warm_start_path(self):
+        """The previous run's policy a new run copies its network from, if any."""
+        source = self.warm_start_source
+        if (not self.warm_start.isChecked() or source is None or not source.is_file()
+                or source == Path(self.policy_path.text()).resolve()):
+            return None
+        return source
 
     def apply_training_preset(self, name):
         preset = TRAINING_PRESETS.get(name)
@@ -624,7 +648,11 @@ class MuJoCoTab(QWidget):
     def update_run_state(self, *_args):
         checkpoint, document = self.existing_run()
         if not checkpoint and document is None:
-            self.run_state.setText("● New run: nothing saved at this path yet.")
+            source = self.warm_start_path()
+            self.run_state.setText(
+                "● New run: nothing saved at this path yet"
+                + (f"; starts from the policy in {source.parent.name}/{source.name}."
+                   if source else "."))
             return
         steps = document.get("training_steps") if document else None
         steps_text = f"{steps:,} steps" if isinstance(steps, int) else "unknown steps"
@@ -634,6 +662,9 @@ class MuJoCoTab(QWidget):
                 f"{'trot prior' if prior else 'no trot prior'}.")
         if not self.resume_training.isChecked():
             text += " Training will refuse to overwrite it; press New run or choose another file."
+        elif prior and document.get("gait_prior") != gait_prior_contract():
+            text += (" ⚠ It was trained with an older trot prior and cannot continue; "
+                     "press New run to start from its policy with the current prior.")
         elif document is not None and prior != self.gait_prior.isChecked():
             text += (" ⚠ The gait prior setting differs from this run; "
                      "press New run to train with the current setting.")
@@ -1210,6 +1241,8 @@ class MuJoCoTab(QWidget):
             arguments.extend(["--steps", str(self.training_steps.value())])
         if resume:
             arguments.append("--resume")
+        elif (source := self.warm_start_path()) is not None:
+            arguments.extend(["--init-from", str(source)])
         if not self.gait_prior.isChecked():
             arguments.append("--no-gait-prior")
         process.start(sys.executable, arguments)

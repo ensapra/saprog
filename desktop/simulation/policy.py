@@ -56,17 +56,23 @@ GAIT_PRIOR_FOOT_OFFSETS = ((.0915, -.098), (-.0915, -.098), (.0915, .098), (-.09
 # The x3 servos run at reduced torque and lag their targets under load, so
 # each swing folds the knees faster than they re-extend and the body sinks;
 # the front legs, carrying more weight, sink most.
-# - Fore/aft toe offset (m, +x toward the front). Zero at this nominal: forward
-#   offsets of 10-20 mm let the body sag 15-30 mm and cost forward progress.
+# Tuned in zero-action rollouts at knee_solref 0.0065 (8 randomized seeds per
+# command; forward, backward, both sideways, turning, forward+turn). The softer
+# knee lets the stance legs fold more, and the version 6 values (front 1.0 /
+# back 0.5, no offset) then walked backward when commanded forward (-19 mm).
+# - Fore/aft toe offset (m, +x toward the front). +5 mm restored forward drive;
+#   +10 mm lost it again. (At knee_solref 0.005, forward offsets of 10-20 mm let
+#   the body sag 15-30 mm.)
 # - Leg-extension push as a multiple of -GAIT_PRIOR_LIFT (25 mm of toe travel
-#   down), per leg in SERVOS order. Front 1.0 / back 0.5 held the stance about
-#   15 mm above the settled stand with no knee contacts, no falls and <=13 deg
-#   tilt in zero-action rollouts; a lighter back push let the back sink, a
-#   heavier front push tipped onto the nose. Kept constant: a push that fades
-#   during swing multiplies the per-step joint change past the slew limit.
-GAIT_PRIOR_STANCE_OFFSET = 0.
-GAIT_PRIOR_STANCE_PUSH = (1., .5, 1., .5)
-GAIT_PRIOR_VERSION = 6
+#   down), per leg in SERVOS order. Front 1.5 / back 1.25 moved the body the
+#   commanded way in every direction (+59 mm forward, +89 mm backward in 6 s)
+#   with no falls, no knee contacts and <=12 deg tilt; front 1.0 or 1.25 with
+#   back 1.25 fell sideways, a lighter back push stalled forward. Kept
+#   constant: a push that fades during swing multiplies the per-step joint
+#   change past the slew limit.
+GAIT_PRIOR_STANCE_OFFSET = .005
+GAIT_PRIOR_STANCE_PUSH = (1.5, 1.25, 1.5, 1.25)
+GAIT_PRIOR_VERSION = 7
 # Leg order follows SERVOS: front_right, back_right, front_left, back_left.
 # The front_right/back_left pair stands while sin(phase) >= 0.
 _GAIT_PRIOR_PAIR = np.array([1., -1., -1., 1.])
@@ -256,7 +262,9 @@ def action_targets(action, previous_target, bounds, nominal=NOMINAL, speed=POLIC
 
 
 class Policy:
-    def __init__(self, path):
+    def __init__(self, path, *, any_gait_prior=False):
+        """Load and validate a policy; `any_gait_prior` accepts one trained with an
+        older trot prior, only for copying its weights into a new run."""
         path = Path(path)
         if path.stat().st_size > 2_000_000:
             raise ValueError("Policy file exceeds 2 MB")
@@ -290,7 +298,7 @@ class Policy:
                 or np.any(self.nominal < self.bounds[:, 0]) or np.any(self.nominal > self.bounds[:, 1])):
             raise ValueError("Invalid policy nominal pose or bounds")
         prior = doc.get("gait_prior")
-        if prior is not None and prior != gait_prior_contract():
+        if prior is not None and prior != gait_prior_contract() and not any_gait_prior:
             raise ValueError("Policy was trained with an older gait prior; start a new run")
         self.gait_prior = prior is not None
         self.layers = []

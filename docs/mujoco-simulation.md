@@ -154,6 +154,17 @@ bounds, nominal pose, command coverage or evaluation protocol; review the change
 and use a new output path instead of comparing incompatible experiments. Use a
 separate output path for independent runs; do not run two trainers against one path.
 
+When such a change stops a run from continuing (for example a new trot-prior
+version), **New run** can start from the previous run's policy instead of random
+weights: with **New run starts from the previous run's policy** ticked (the
+default), the GUI passes `--init-from <previous walk.json>`. This works for a
+policy trained with an older trot prior. The PPO checkpoint beside it is copied
+whole (actor, critic, learned exploration noise, optimizer, curriculum stage and
+lifetime step count); only the evaluation history starts fresh in the new output
+folder. Without a checkpoint only the actor is copied, and its random critic
+costs a lot: in a 400k-step check the actor-only start fell from 98% to 25%
+fall-free and never left the stand stage.
+
 Every 25,000 transitions (rounded to a rollout boundary), evaluation runs the
 shared environment's complete deterministic probe set (55 commands with all
 families and bands enabled), deterministic actions, and two fixed randomization
@@ -490,8 +501,8 @@ joint coordinates. The default +/-150 degree profile is an assumption, not a
 mechanical-clearance or EEPROM measurement.
 
 The offline profile contains `mechanism.knee_solref`, currently assumed to be
-`0.005 1` seconds/damping ratio. It is a deliberately soft worst case, not a
-measured stiffness: the linkage flexes up to about 4 degrees while walking,
+`0.0065 1` seconds/damping ratio. It is a deliberately soft worst case, not a
+measured stiffness (at `0.005 1` the linkage flexed up to about 4 degrees while walking),
 so a stiffer real knee should only perform better. The earlier `0.01 1` let
 the knee flex about 6 degrees standing and 16 degrees while walking (about
 30 mm at the toe, more than the gait's 25 mm lift), so feet could not leave

@@ -40,7 +40,7 @@ def validate_profile(document):
     mechanism = document.get("mechanism", {})
     if not isinstance(mechanism, dict):
         raise ValueError("Mechanism settings must be a mapping")
-    solref = mechanism.get("knee_solref", "0.005 1")
+    solref = mechanism.get("knee_solref", "0.0065 1")
     if not isinstance(solref, str):
         raise ValueError("Knee solref must be a string")
     parts = solref.split()
@@ -106,7 +106,7 @@ def build_model(*, urdf=URDF, profile=None, supported=False, timestep=.001, heig
                   conaffinity=str(2 | all_leg_collision_bits))
     equality = ET.SubElement(xml, "equality")
     mechanism = profile.get("mechanism", {})
-    knee_solref = mechanism.get("knee_solref", "0.005 1")
+    knee_solref = mechanism.get("knee_solref", "0.0065 1")
     actuators = ET.SubElement(xml, "actuator")
     by_parent = {}
     for joint in joints:
