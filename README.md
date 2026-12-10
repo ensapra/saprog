@@ -146,6 +146,7 @@ policy transfer to hardware requires validation on the physical robot.
 | [sequences/](sequences/) | Saved timelines |
 | [policies/](policies/) | Saved policy exports, training checkpoints and evaluation records |
 | [urdf/](urdf/) | Robot geometry, meshes and joint mappings |
+| [solidworks/](solidworks/) | SolidWorks CAD files, including robot parts and assemblies |
 | [docs/](docs/README.md) | Current operation, architecture, style and testing guides |
 
 The legacy ROS/Tk source tree and shell launchers have been retired. Build,
