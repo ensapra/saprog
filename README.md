@@ -14,6 +14,20 @@ a 12-servo quadruped robot.
   <img src="docs/images/saprog-motion-demo.gif" alt="Animated demonstration of Saprog moving on the floor" width="480">
 </p>
 
+### Desktop interface
+
+The desktop application provides dedicated views for monitoring telemetry,
+editing poses, recording motion and building timelines.
+
+<p align="center">
+  <img src="docs/images/desktop-statistics.png" alt="Saprog Statistics tab with servo telemetry and IMU orientation" width="49%">
+  <img src="docs/images/desktop-static-animator.png" alt="Saprog Static Animator tab with servo pose controls and saved keyframes" width="49%">
+</p>
+<p align="center">
+  <img src="docs/images/desktop-motion-recorder.png" alt="Saprog Motion Recorder tab" width="49%">
+  <img src="docs/images/desktop-timeline.png" alt="Saprog TimeLine tab editing a motion sequence" width="49%">
+</p>
+
 Saprog combines a Qt for Python application, a robot model and hardware drivers
 for developing quadruped motion. Create poses and timelines, record movements,
 map a gamepad and test motion in simulation. The physical robot uses twelve
